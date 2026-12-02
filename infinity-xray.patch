@@ -828,7 +828,7 @@ new file mode 100644
 index 0000000..166963b
 --- /dev/null
 +++ b/common/icusers/icusers.go
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,294 @@
 +// Package icusers holds per-user server policy of Infinity Xray: delayed
 +// revocation of removed users, a connection limit and a shared rate limit.
 +// Everything is off unless enabled through the environment at process start.
@@ -1073,14 +1073,16 @@ index 0000000..166963b
 +	// Бесплатные: свой лимит в обе стороны для email из файла XRAY_IC_FREE_USERS_FILE.
 +	rateFree  = float64(icstats.EnvSeconds("XRAY_IC_FREE_RATE_MBPS", 0)) * 1e6 / 8
 +	freeUsers = newFreeList(os.Getenv("XRAY_IC_FREE_USERS_FILE"))
++	premiumRate = float64(icstats.EnvSeconds("XRAY_IC_PREMIUM_RATE_MBPS", 0)) * 1e6 / 8
++	premiumUsers = newUserList(os.Getenv("XRAY_IC_PREMIUM_USERS_FILE"), "premium users")
 +	// Без лимита: email из файла XRAY_IC_UNLIMITED_USERS_FILE не получают ведро скорости.
 +	unlimitedUsers = newUserList(os.Getenv("XRAY_IC_UNLIMITED_USERS_FILE"), "unlimited users")
-+	buckets        sync.Map // "u"/"d" + "f"/"p" + email -> *Bucket
++	buckets        sync.Map // "u"/"d" + "f"/"m"/"p" + email -> *Bucket
 +)
 +
 +// RateLimited reports whether any user rate limit is on.
 +func RateLimited() bool {
-+	return rateUp > 0 || rateDown > 0 || (rateFree > 0 && freeUsers != nil)
++	return rateUp > 0 || rateDown > 0 || (rateFree > 0 && freeUsers != nil) || (premiumRate > 0 && premiumUsers != nil)
 +}
 +
 +// IsFree reports whether email is in the free users file.
@@ -1100,6 +1102,8 @@ index 0000000..166963b
 +	// Тариф входит в ключ: после смены тарифа новые соединения берут новое ведро.
 +	if IsFree(email) {
 +		prefix, rate = prefix+"f", rateFree
++	} else if premiumRate > 0 && premiumUsers.has(email) {
++		prefix, rate = prefix+"m", premiumRate
 +	} else {
 +		prefix += "p"
 +	}
