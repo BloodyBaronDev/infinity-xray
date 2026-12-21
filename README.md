@@ -170,6 +170,7 @@ The governor is off by default for the standalone binary: enable it with `XRAY_X
 | `XRAY_IC_FREE_RATE_MBPS` | `0` | Rate for emails from the free list, both directions, Mbit/s |
 | `XRAY_IC_FREE_USERS_FILE` | unset | Free list file, one email per line |
 | `XRAY_IC_UNLIMITED_USERS_FILE` | unset | Emails in this file skip all rate limits; wins over the free list |
+| `XRAY_RESERVE_PREFIXES` | unset | Префиксы тегов резервных выходов через запятую. Пустое значение сохраняет обычное расписание. |
 | `XRAY_IC_METRICS_LISTEN` | unset | `/metrics` address, e.g. `127.0.0.1:9550`; don't expose publicly |
 | `XRAY_IC_DRAIN_SECONDS` | `0` | Wait for connections on shutdown, s |
 | `XRAY_IC_START_TIMEOUT` | `60` | Start limit, s; ≤0 disables |
@@ -206,3 +207,9 @@ All in Russian. Found a bug or have a question? Open an [issue](https://github.c
 ## 📄 License
 
 [Mozilla Public License 2.0](LICENSE)
+
+### Проверки резервных маршрутов и очереди XHTTP
+
+При включённом режиме `burstObservatory` сначала проверяет все выходы. Основные проверяются как обычно. Для резерва задайте, например, `XRAY_RESERVE_PREFIXES=backup-,spare-`. При успешных основных пробах резерв проверяется один раз за окно `interval × sampling`. После отказа ранее доступного основного выхода или при отсутствии успешных основных проб резерв перепроверяется сразу, затем раз в `interval`. После восстановления частота снижается по окончании окна после сбоя. При `sampling=1` режим не действует. Порог выбора балансировщика остаётся прежним. Последний результат резерва может устареть до следующей пробы.
+
+В локальном `/metrics` метрики `infinity_xhttp_*` показывают число попыток записи и незавершённых операций, суммарную и максимальную длительность записи, число записей от 1 и 10 секунд, наблюдаемый максимум глубины канала и буфера переупорядочения, случаи полного канала и превышения лимита переупорядочения. Показатели общие для процесса. Полный канал в момент наблюдения сам по себе не доказывает задержку. Сопоставляйте прирост счётчиков с ошибками HTTP за тот же интервал.

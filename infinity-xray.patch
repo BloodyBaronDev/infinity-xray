@@ -34849,3 +34849,415 @@ index 71bd6ce..e028260 100644
  	}
  
  	if sn := c.parseServerName(); len(sn) > 0 {
+diff --git a/app/observatory/burst/adaptive.go b/app/observatory/burst/adaptive.go
+new file mode 100644
+index 0000000..926112b
+--- /dev/null
++++ b/app/observatory/burst/adaptive.go
+@@ -0,0 +1,127 @@
++package burst
++
++import (
++	"context"
++	"os"
++	"strings"
++	"sync"
++	"time"
++)
++
++// Пустой список оставляет штатное расписание. Значение можно задать при сборке.
++var reservePrefixes string
++
++type reservePlan struct {
++	mu        sync.Mutex
++	prefixes  []string
++	wake      chan struct{}
++	lastOK    map[string]time.Time
++	fastUntil time.Time
++	window    time.Duration
++}
++
++func newReservePlan(s *HealthPingSettings) *reservePlan {
++	value, ok := os.LookupEnv("XRAY_RESERVE_PREFIXES")
++	if !ok {
++		value = reservePrefixes
++	}
++	p := &reservePlan{wake: make(chan struct{}, 1), lastOK: make(map[string]time.Time), window: s.Interval * time.Duration(s.SamplingCount)}
++	for _, v := range strings.Split(value, ",") {
++		if v = strings.TrimSpace(v); v != "" {
++			p.prefixes = append(p.prefixes, v)
++		}
++	}
++	if len(p.prefixes) == 0 || s.SamplingCount < 2 {
++		return nil
++	}
++	return p
++}
++func (p *reservePlan) reserve(tag string) bool {
++	for _, v := range p.prefixes {
++		if strings.HasPrefix(tag, v) {
++			return true
++		}
++	}
++	return false
++}
++func (p *reservePlan) split(tags []string) (main, backup []string) {
++	for _, t := range tags {
++		if p.reserve(t) {
++			backup = append(backup, t)
++		} else {
++			main = append(main, t)
++		}
++	}
++	return
++}
++func (p *reservePlan) result(tag string, ok bool, now time.Time) {
++	if p.reserve(tag) {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if ok {
++		p.lastOK[tag] = now
++		return
++	}
++	_, wasOK := p.lastOK[tag]
++	delete(p.lastOK, tag)
++	if wasOK || len(p.lastOK) == 0 {
++		if !now.Before(p.fastUntil) {
++			select {
++			case p.wake <- struct{}{}:
++			default:
++			}
++		}
++		p.fastUntil = now.Add(p.window)
++	}
++}
++func (p *reservePlan) fast(tags []string, now time.Time) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	for t, at := range p.lastOK {
++		if now.Sub(at) >= p.window*2 {
++			delete(p.lastOK, t)
++		}
++	}
++	if now.Before(p.fastUntil) {
++		return true
++	}
++	for _, t := range tags {
++		if _, ok := p.lastOK[t]; ok {
++			return false
++		}
++	}
++	return true
++}
++
++// При сбое не ждём очередного такта. Параллельные пробы одного раунда не дублируем.
++func (p *reservePlan) run(ctx context.Context, interval time.Duration, selector func() ([]string, error), check func([]string)) {
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	last := time.Now()
++	for {
++		urgent := false
++		select {
++		case <-ctx.Done():
++			return
++		case <-p.wake:
++			urgent = true
++		case <-ticker.C:
++		}
++		tags, err := selector()
++		if err != nil || ctx.Err() != nil {
++			continue
++		}
++		main, backup := p.split(tags)
++		now := time.Now()
++		if len(backup) == 0 {
++			continue
++		}
++		if !urgent && !p.fast(main, now) && now.Sub(last) < p.window-interval/2 {
++			continue
++		}
++		last = now
++		check(backup)
++	}
++}
+diff --git a/app/observatory/burst/adaptive_test.go b/app/observatory/burst/adaptive_test.go
+new file mode 100644
+index 0000000..80bced9
+--- /dev/null
++++ b/app/observatory/burst/adaptive_test.go
+@@ -0,0 +1,72 @@
++package burst
++
++import (
++	"context"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestReserveSchedule(t *testing.T) {
++	t.Setenv("XRAY_RESERVE_PREFIXES", "backup-,second-")
++	synctest.Test(t, func(t *testing.T) {
++		p := newReservePlan(&HealthPingSettings{Interval: 10 * time.Second, SamplingCount: 6})
++		ctx, cancel := context.WithCancel(t.Context())
++		defer cancel()
++		calls := 0
++		selectTags := func() ([]string, error) { return []string{"primary", "backup-1", "second-2"}, nil }
++		p.result("primary", true, time.Now())
++		go p.run(ctx, 10*time.Second, selectTags, func(tags []string) {
++			if len(tags) != 2 || tags[0] != "backup-1" || tags[1] != "second-2" {
++				t.Error(tags)
++			}
++			calls++
++		})
++		synctest.Wait()
++		expect := func(n int) {
++			t.Helper()
++			synctest.Wait()
++			if calls != n {
++				t.Fatalf("получено %d, ожидалось %d", calls, n)
++			}
++		}
++		time.Sleep(59 * time.Second)
++		expect(0)
++		time.Sleep(2 * time.Second)
++		expect(1)
++		p.result("backup-1", false, time.Now())
++		expect(1)
++		p.result("primary", false, time.Now())
++		expect(2)
++		p.result("primary", false, time.Now())
++		expect(2)
++		time.Sleep(30 * time.Second)
++		expect(5)
++		p.result("primary", true, time.Now())
++		time.Sleep(39 * time.Second)
++		expect(8)
++		time.Sleep(49 * time.Second)
++		expect(8)
++		time.Sleep(2 * time.Second)
++		expect(9)
++		cancel()
++		synctest.Wait()
++		time.Sleep(time.Minute)
++		expect(9)
++	})
++}
++func TestReserveDisabled(t *testing.T) {
++	t.Setenv("XRAY_RESERVE_PREFIXES", "")
++	if newReservePlan(&HealthPingSettings{SamplingCount: 6}) != nil {
++		t.Fatal("неожиданное включение")
++	}
++}
++func TestReserveAllUnavailable(t *testing.T) {
++	t.Setenv("XRAY_RESERVE_PREFIXES", "backup")
++	p := newReservePlan(&HealthPingSettings{Interval: 10 * time.Second, SamplingCount: 6})
++	now := time.Now()
++	p.result("old", true, now)
++	if !p.fast([]string{"new"}, now) || !p.fast(nil, now) || !p.fast([]string{"old"}, now.Add(2*time.Minute)) {
++		t.Fatal("устаревший результат")
++	}
++}
+diff --git a/app/observatory/burst/healthping.go b/app/observatory/burst/healthping.go
+index b5cc021..0a15ecd 100644
+--- a/app/observatory/burst/healthping.go
++++ b/app/observatory/burst/healthping.go
+@@ -31,6 +31,7 @@ type HealthPing struct {
+ 	dispatcher    routing.Dispatcher
+ 	access        sync.Mutex
+ 	ticker        *time.Ticker
++	reserve       *reservePlan
+ 
+ 	Settings *HealthPingSettings
+ 	Results  map[string]*HealthPingRTTS
+@@ -83,6 +84,7 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
+ 		cancelCtx:  cancel,
+ 		dispatcher: dispatcher,
+ 		Settings:   settings,
++		reserve:    newReservePlan(settings),
+ 		Results:    nil,
+ 	}
+ }
+@@ -95,6 +97,9 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
+ 	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
+ 	ticker := time.NewTicker(interval)
+ 	h.ticker = ticker
++	if h.reserve != nil {
++		go h.reserve.run(h.ctx, h.Settings.Interval, selector, func(tags []string) { h.doCheck(h.ctx, tags, 0, 1) })
++	}
+ 
+ 	// init run to get a fast check result
+ 	go func() {
+@@ -120,7 +125,12 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
+ 					errors.LogDebug(h.ctx, "scheduled health check not finished before next round, canceling previous one")
+ 					(*old)()
+ 				}
+-				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
++				scheduled := tags
++				if h.reserve != nil {
++					scheduled, _ = h.reserve.split(tags)
++				}
++				h.doCheck(subCtx, scheduled, interval, h.Settings.SamplingCount)
++				cancel()
+ 				h.cancelPending.CompareAndSwap(&cancel, nil)
+ 				h.Cleanup(tags)
+ 			}()
+@@ -217,6 +227,9 @@ func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.D
+ 	for i := 0; i < count; i++ {
+ 		select {
+ 		case rtt := <-ch:
++			if h.reserve != nil {
++				h.reserve.result(rtt.handler, rtt.value > 0 && rtt.value != rttFailed, time.Now())
++			}
+ 			if rtt.value > 0 {
+ 				// should not put results when network is down
+ 				h.PutResult(rtt.handler, rtt.value)
+diff --git a/common/icstats/upload.go b/common/icstats/upload.go
+new file mode 100644
+index 0000000..b93b460
+--- /dev/null
++++ b/common/icstats/upload.go
+@@ -0,0 +1,47 @@
++package icstats
++
++import (
++	"sync/atomic"
++	"time"
++)
++
++var (
++	UploadPushes, UploadWaiting, UploadFull, UploadSlow, UploadTimeoutScale atomic.Int64
++	UploadWaitNS, UploadMaxNS, UploadPeak, ReorderPeak, ReorderOverflow     atomic.Int64
++)
++
++func RaisePeak(v *atomic.Int64, n int64) {
++	for old := v.Load(); n > old; old = v.Load() {
++		if v.CompareAndSwap(old, n) {
++			return
++		}
++	}
++}
++
++func FinishUploadWait(start time.Time) {
++	UploadWaiting.Add(-1)
++	ns := time.Since(start).Nanoseconds()
++	UploadWaitNS.Add(ns)
++	RaisePeak(&UploadMaxNS, ns)
++	if ns >= int64(time.Second) {
++		UploadSlow.Add(1)
++	}
++	if ns >= int64(10*time.Second) {
++		UploadTimeoutScale.Add(1)
++	}
++}
++
++func init() {
++	metrics = append(metrics,
++		counter("infinity_xhttp_push_total", "Попытки записи в очередь.", &UploadPushes),
++		gauge("infinity_xhttp_push_active", "Незавершённые попытки записи.", &UploadWaiting),
++		counter("infinity_xhttp_full_total", "Полная очередь перед записью.", &UploadFull),
++		gauge("infinity_xhttp_depth_max", "Максимум пакетов в канале при наблюдении.", &UploadPeak),
++		gauge("infinity_xhttp_reorder_max", "Максимум пакетов в очереди переупорядочения.", &ReorderPeak),
++		counter("infinity_xhttp_reorder_overflow_total", "Превышения лимита переупорядочения.", &ReorderOverflow),
++		counter("infinity_xhttp_push_ge_1s_total", "Записи длительностью от секунды.", &UploadSlow),
++		counter("infinity_xhttp_push_ge_10s_total", "Записи длительностью от десяти секунд.", &UploadTimeoutScale),
++		metric{"infinity_xhttp_push_seconds_total", "counter", "Суммарное время записи.", func() float64 { return time.Duration(UploadWaitNS.Load()).Seconds() }},
++		metric{"infinity_xhttp_push_max_seconds", "gauge", "Максимальное время записи.", func() float64 { return time.Duration(UploadMaxNS.Load()).Seconds() }},
++	)
++}
+diff --git a/transport/internet/splithttp/upload_metrics_test.go b/transport/internet/splithttp/upload_metrics_test.go
+new file mode 100644
+index 0000000..3326a74
+--- /dev/null
++++ b/transport/internet/splithttp/upload_metrics_test.go
+@@ -0,0 +1,44 @@
++package splithttp
++
++import (
++	"github.com/xtls/xray-core/common/icstats"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestUploadMetricsBlocked(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(1)
++		if err := q.Push(Packet{}); err != nil {
++			t.Fatal(err)
++		}
++		full, slow, active := icstats.UploadFull.Load(), icstats.UploadTimeoutScale.Load(), icstats.UploadWaiting.Load()
++		ch := make(chan error, 1)
++		go func() { ch <- q.Push(Packet{}) }()
++		synctest.Wait()
++		if icstats.UploadWaiting.Load() != active+1 || icstats.UploadFull.Load() != full+1 {
++			t.Fatal("ожидание не учтено")
++		}
++		time.Sleep(10 * time.Second)
++		q.Close()
++		if <-ch == nil || icstats.UploadTimeoutScale.Load() != slow+1 || icstats.UploadWaiting.Load() != active {
++			t.Fatal("счётчики после закрытия")
++		}
++	})
++}
++func TestUploadMetricsReorder(t *testing.T) {
++	q := NewUploadQueue(1)
++	defer q.Close()
++	before := icstats.ReorderOverflow.Load()
++	go func() {
++		for i := 1; i <= 3; i++ {
++			if q.Push(Packet{Seq: uint64(i)}) != nil {
++				return
++			}
++		}
++	}()
++	if _, err := q.Read(make([]byte, 1)); err == nil || icstats.ReorderOverflow.Load() != before+1 {
++		t.Fatal("превышение лимита не учтено")
++	}
++}
+diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
+index 8f4a076..6d582cb 100644
+--- a/transport/internet/splithttp/upload_queue.go
++++ b/transport/internet/splithttp/upload_queue.go
+@@ -5,8 +5,10 @@ package splithttp
+ 
+ import (
+ 	"container/heap"
++	"github.com/xtls/xray-core/common/icstats"
+ 	"io"
+ 	"sync/atomic"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/signal/done"
+@@ -41,8 +43,17 @@ func (h *uploadQueue) Push(p Packet) error {
+ 	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
+ 		return errors.New("h.reader already exists")
+ 	}
++	icstats.UploadPushes.Add(1)
++	depth := len(h.pushedPackets)
++	if depth == cap(h.pushedPackets) {
++		icstats.UploadFull.Add(1)
++	}
++	icstats.RaisePeak(&icstats.UploadPeak, int64(depth))
++	icstats.UploadWaiting.Add(1)
++	defer icstats.FinishUploadWait(time.Now())
+ 	select {
+-	case h.pushedPackets <- p: // no panic
++	case h.pushedPackets <- p:
++		icstats.RaisePeak(&icstats.UploadPeak, int64(len(h.pushedPackets))) // no panic
+ 		if h.closed.Done() {
+ 			return errors.New("packet queue closed")
+ 		}
+@@ -102,7 +113,9 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 
+ 		// misordered packet
+ 		if packet.Seq > h.nextSeq {
++			icstats.RaisePeak(&icstats.ReorderPeak, int64(len(h.heap)+1))
+ 			if len(h.heap) > h.maxPackets {
++				icstats.ReorderOverflow.Add(1)
+ 				// the "reassembly buffer" is too large, and we want to
+ 				// constrain memory usage somehow. let's tear down the
+ 				// connection, and hope the application retries.
