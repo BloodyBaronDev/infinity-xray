@@ -163,7 +163,7 @@ The governor is off by default for the standalone binary: enable it with `XRAY_X
 | Variable | Default | Meaning |
 |---|---|---|
 | `XRAY_IC_QUIC_KEEPALIVE` | `10` | QUIC keepalive interval, s; ≤0 disables |
-| `XRAY_IC_MUX_KEEPALIVE` | `5` | Silence before mux keepalive, s; ≤0 disables |
+| `XRAY_IC_MUX_KEEPALIVE` | `5` | Silence before mux keepalive, s (±35% jitter); ≤0 disables |
 | `XRAY_IC_STATS` | `60` | icstats summary interval, s; ≤0 disables |
 | `XRAY_XHTTP_FLOW` | `on` in Docker, off for the binary | Server-side governor |
 | `XRAY_XHTTP_FLOW_COMPETE` | off | Experimental governor competition mode |

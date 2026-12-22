@@ -164,7 +164,7 @@ xray version
 | Переменная | По умолчанию | Значение |
 |---|---|---|
 | `XRAY_IC_QUIC_KEEPALIVE` | `10` | Интервал QUIC keepalive, с; ≤0 отключает |
-| `XRAY_IC_MUX_KEEPALIVE` | `5` | Тишина перед mux keepalive, с; ≤0 отключает |
+| `XRAY_IC_MUX_KEEPALIVE` | `5` | Тишина перед mux keepalive, с (с джиттером ±35%); ≤0 отключает |
 | `XRAY_IC_STATS` | `60` | Интервал сводки icstats, с; ≤0 отключает сводку |
 | `XRAY_XHTTP_FLOW` | в Docker `on`, у бинарника выключен | Серверный governor |
 | `XRAY_XHTTP_FLOW_COMPETE` | выключено | Экспериментальный режим конкуренции governor |

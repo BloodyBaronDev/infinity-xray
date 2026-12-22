@@ -1483,10 +1483,11 @@ diff --git a/common/mux/server.go b/common/mux/server.go
 index 8dd48a1..e8515b4 100644
 --- a/common/mux/server.go
 +++ b/common/mux/server.go
-@@ -3,11 +3,13 @@ package mux
+@@ -3,11 +3,14 @@ package mux
  import (
  	"context"
  	"io"
++	"math/rand/v2"
 +	"sync/atomic"
  	"time"
  
@@ -1497,7 +1498,7 @@ index 8dd48a1..e8515b4 100644
  	"github.com/xtls/xray-core/common/log"
  	"github.com/xtls/xray-core/common/net"
  	"github.com/xtls/xray-core/common/protocol"
-@@ -23,6 +25,12 @@ type Server struct {
+@@ -23,6 +26,12 @@ type Server struct {
  	dispatcher routing.Dispatcher
  }
  
@@ -1510,7 +1511,7 @@ index 8dd48a1..e8515b4 100644
  // NewServer creates a new mux.Server.
  func NewServer(ctx context.Context) *Server {
  	s := &Server{}
-@@ -39,7 +47,7 @@ func (s *Server) Type() interface{} {
+@@ -39,7 +48,7 @@ func (s *Server) Type() interface{} {
  
  // Dispatch implements routing.Dispatcher
  func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport.Link, error) {
@@ -1519,7 +1520,7 @@ index 8dd48a1..e8515b4 100644
  		return s.dispatcher.Dispatch(ctx, dest)
  	}
  
-@@ -60,7 +68,7 @@ func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport
+@@ -60,7 +69,7 @@ func (s *Server) Dispatch(ctx context.Context, dest net.Destination) (*transport
  
  // DispatchLink implements routing.Dispatcher
  func (s *Server) DispatchLink(ctx context.Context, dest net.Destination, link *transport.Link) error {
@@ -1528,7 +1529,7 @@ index 8dd48a1..e8515b4 100644
  		return s.dispatcher.DispatchLink(ctx, dest, link)
  	}
  	worker, err := NewServerWorker(ctx, s.dispatcher, link)
-@@ -90,24 +98,81 @@ type ServerWorker struct {
+@@ -90,24 +99,102 @@ type ServerWorker struct {
  	sessionManager *SessionManager
  	done           *done.Instance
  	timer          *time.Ticker
@@ -1572,9 +1573,28 @@ index 8dd48a1..e8515b4 100644
  	return worker, nil
  }
  
++// muxKeepAliveDelay возвращает интервал с джиттером ±35%,
++// чтобы в тишине keepalive не шёл ровным метрономом.
++func muxKeepAliveDelay(base time.Duration) time.Duration {
++	if base <= 0 {
++		return 0
++	}
++	jitter := int64(base) * 35 / 100
++	if jitter <= 0 {
++		return base
++	}
++	delta := rand.Int64N(2*jitter+1) - jitter
++	d := base + time.Duration(delta)
++	if d < time.Second {
++		return time.Second
++	}
++	return d
++}
++
 +// keepAlive: IC-форк. Если клиенту ничего не писали дольше интервала, шлёт пустой
 +// KeepAlive, чтобы CDN не закрыл тихий поток скачивания XHTTP. Стандартный клиент его
-+// отбрасывает. Интервал — XRAY_IC_MUX_KEEPALIVE, секунды (по умолчанию 5, 0 — выключено).
++// отбрасывает. Интервал — XRAY_IC_MUX_KEEPALIVE, секунды (по умолчанию 5, 0 — выключено),
++// с джиттером ±35% на каждый следующий тик.
 +func (w *ServerWorker) keepAlive() {
 +	defer icstats.MuxWorkersActive.Add(-1)
 +	sec := icstats.EnvSeconds("XRAY_IC_MUX_KEEPALIVE", 5)
@@ -1582,15 +1602,16 @@ index 8dd48a1..e8515b4 100644
 +		<-w.done.Wait()
 +		return
 +	}
-+	interval := time.Duration(sec) * time.Second
-+	t := time.NewTicker(time.Second)
++	base := time.Duration(sec) * time.Second
++	next := muxKeepAliveDelay(base)
++	t := time.NewTicker(500 * time.Millisecond)
 +	defer t.Stop()
 +	for {
 +		select {
 +		case <-w.done.Wait():
 +			return
 +		case <-t.C:
-+			if time.Since(time.Unix(0, w.lastWrite.Load())) < interval {
++			if time.Since(time.Unix(0, w.lastWrite.Load())) < next {
 +				continue
 +			}
 +			b := buf.New()
@@ -1604,6 +1625,7 @@ index 8dd48a1..e8515b4 100644
 +				return
 +			}
 +			icstats.MuxKeepAlives.Add(1)
++			next = muxKeepAliveDelay(base)
 +		}
 +	}
 +}
@@ -1611,7 +1633,7 @@ index 8dd48a1..e8515b4 100644
  func handle(ctx context.Context, s *Session, output buf.Writer) {
  	writer := NewResponseWriter(s.ID, output, s.transferType)
  	if err := buf.Copy(s.input, writer); err != nil {
-@@ -163,6 +228,7 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
+@@ -163,6 +250,7 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
  }
  
  func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
