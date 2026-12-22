@@ -52,9 +52,9 @@ Replaces the Xray inside [Remnawave Node](https://github.com/remnawave/node) wit
 0.3.0 on a production node behind a CDN: "free" at 5 Mbit/s measured 4.8–4.9, regular at 13 Mbit/s measured 12.4–12.6, "unlimited" reached 72 Mbit/s over 3 streams; removing a key from the list restored the 13 Mbit/s limit.
 Small samples, partly on earlier builds. Details and caveats: [TEST_RESULTS.md](TEST_RESULTS.md) (in Russian) and [reports](reports/).
 
-## Локальная версия 0.3.4
+## Версия 0.3.4
 
-Для локальной сборки используйте `python build.py build` или `python build.py image`. Готовый локальный образ имеет тег `infinity-xray:0.3.4-node3.4.6`. Команды установки ниже относятся к опубликованной версии 0.3.3.
+[Бинарники Linux и Windows amd64 и контрольные суммы](https://github.com/BloodyBaronDev/infinity-xray/releases/tag/v0.3.4) · [Результаты испытаний](https://github.com/BloodyBaronDev/infinity-xray/blob/v0.3.4/reports/0.3.4-local.md)
 
 ## 🐳 Install
 
@@ -80,7 +80,7 @@ Change one line in `docker-compose.yml`:
  services:
    remnanode:
 -    image: remnawave/node:latest
-+    image: ghcr.io/bloodybarondev/infinity-xray:0.3.3
++    image: ghcr.io/bloodybarondev/infinity-xray:0.3.4
 ```
 
 ### 3. Restart the node
@@ -95,7 +95,7 @@ docker compose pull && docker compose up -d
 ### 4. Verify
 
 ```bash
-docker exec remnanode xray version        # should show Infinity-Xray/v0.3.3
+docker exec remnanode xray version        # should show Infinity-Xray/v0.3.4
 docker logs --tail 50 remnanode           # no startup errors
 docker logs remnanode 2>&1 | grep icstats # a summary appears every 60 s
 ```
@@ -109,7 +109,7 @@ Set variables from [Settings](#️-settings) in the service's `environment`:
 ```yaml
 services:
   remnanode:
-    image: ghcr.io/bloodybarondev/infinity-xray:0.3.3
+    image: ghcr.io/bloodybarondev/infinity-xray:0.3.4
     environment:
       XRAY_IC_USER_MAX_CONNS: "8"               # VLESS connections per user
       XRAY_IC_METRICS_LISTEN: "127.0.0.1:9550"  # Prometheus metrics, local only
