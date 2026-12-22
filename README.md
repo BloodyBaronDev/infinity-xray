@@ -76,7 +76,7 @@ Change one line in `docker-compose.yml`:
  services:
    remnanode:
 -    image: remnawave/node:latest
-+    image: ghcr.io/bloodybarondev/infinity-xray:0.3.2
++    image: ghcr.io/bloodybarondev/infinity-xray:0.3.3
 ```
 
 ### 3. Restart the node
@@ -91,7 +91,7 @@ docker compose pull && docker compose up -d
 ### 4. Verify
 
 ```bash
-docker exec remnanode xray version        # should show Infinity-Xray/v0.3.2
+docker exec remnanode xray version        # should show Infinity-Xray/v0.3.3
 docker logs --tail 50 remnanode           # no startup errors
 docker logs remnanode 2>&1 | grep icstats # a summary appears every 60 s
 ```
@@ -105,7 +105,7 @@ Set variables from [Settings](#️-settings) in the service's `environment`:
 ```yaml
 services:
   remnanode:
-    image: ghcr.io/bloodybarondev/infinity-xray:0.3.2
+    image: ghcr.io/bloodybarondev/infinity-xray:0.3.3
     environment:
       XRAY_IC_USER_MAX_CONNS: "8"               # VLESS connections per user
       XRAY_IC_METRICS_LISTEN: "127.0.0.1:9550"  # Prometheus metrics, local only
