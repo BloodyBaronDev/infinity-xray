@@ -6,10 +6,22 @@ Infinity Xray — набор серверных изменений к [XTLS/Xray
 ## База
 
 - XTLS/Xray-core, тег `v26.11.9`.
-- Commit: `a4a3dff5b20c2faae567b742c172c7b95e75c083`.
+- Commit: `676eaf66f8f05d4d558ee7a74b4736623d3feeb9`.
 - Лицензия исходников и объединённого патча: Mozilla Public License 2.0;
   полный текст находится в `LICENSE`.
 - Авторские уведомления в исходных файлах и патчах сохраняются.
+
+## Изменения 0.3.4
+
+Использованы и адаптированы изменения и тесты из XTLS/Xray-core (MPL-2.0). Для #7470 использована только идея локального таймера ожидания GET. Общая реализация периодических задач сохранена. Из #7666 перенесена диагностика наблюдения с адаптацией к API 26.11.9.
+
+- [eric15342335, #7579](https://github.com/XTLS/Xray-core/pull/7579) — `fe1353031d3d02dd2d477fc500b32402ad3043fb`.
+- [StarProxima, #7370](https://github.com/XTLS/Xray-core/pull/7370) — `68955ea854d0663c76aa91dbf5094d851ef9ebf4`.
+- [ODtian, #7296](https://github.com/XTLS/Xray-core/pull/7296) — `8628110556e89ac5f1ab735801d0029e31329447`.
+- [Shilmoon, #7413](https://github.com/XTLS/Xray-core/pull/7413) — `36c5179be7237aa5d98597af95ace8154fa85a58`.
+- [Cr0WD, #7459](https://github.com/XTLS/Xray-core/pull/7459) — `b4bab649a585e3832a7da249e492d91eeac894eb`.
+- [earmark-halt, #7666](https://github.com/XTLS/Xray-core/pull/7666) — `18ab28397fb133dfcc5274a7112d950d257781af`.
+- [Fangliding, #7470](https://github.com/XTLS/Xray-core/pull/7470) — `4b2fabb98c2e9c6500053edc53c84c520bc2d244`.
 
 ## Источники изменений
 

@@ -34277,57 +34277,6 @@ index 0000000..6b610d9
 +		t.Fatalf("governed server: %s; stock: %s", got, want)
 +	}
 +}
-diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
-index 5ec3173..c50558d 100644
---- a/transport/internet/splithttp/hub.go
-+++ b/transport/internet/splithttp/hub.go
-@@ -6,7 +6,6 @@ import (
- 	"crypto/rand"
- 	gotls "crypto/tls"
- 	"encoding/base64"
--	"encoding/json"
- 	"fmt"
- 	"io"
- 	"net/http"
-@@ -526,6 +525,10 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
- 			_ = pktConn.Close()
- 		}()
- 	} else {
-+		// Проверяем параметры до открытия сокета.
-+		if _, err := l.config.serverHTTP2Config(); err != nil {
-+			return nil, err
-+		}
- 		var addr net.Addr
- 		if port == net.Port(0) { // unix
- 			addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
-@@ -556,12 +559,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
- 
- 		handler.localAddr = l.listener.Addr()
- 
--		var http2Config *http.HTTP2Config
--		if len(l.config.H2Params) > 0 {
--			http2Config = new(http.HTTP2Config)
--			if err := json.Unmarshal(l.config.H2Params, http2Config); err != nil {
--				return nil, errors.New("failed to parse HTTP2Config").Base(err)
--			}
-+		http2Config, err := l.config.serverHTTP2Config()
-+		if err != nil {
-+			return nil, err
- 		}
- 
- 		// server can handle both plaintext HTTP/1.1 and h2c
-@@ -575,6 +575,11 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
- 			Protocols:         protocols,
- 			HTTP2:             http2Config,
- 		}
-+		if l.config.h2FlowOn() {
-+			fl := &flowListener{Listener: l.listener, up: flowDefault, down: flowDefault, sendWindow: l.config.h2SendWindow(), noQueueCuts: l.config.GetH2Flow().GetNoQueueCuts()}
-+			fl.connWindow = h2ConnWindow(l.server.HTTP2)
-+			l.listener = fl
-+		}
- 		go func() {
- 			if err := l.server.Serve(l.listener); err != nil {
- 				errors.LogErrorInner(ctx, err, "failed to serve HTTP for XHTTP")
 diff --git a/transport/internet/splithttp/splithttp_test.go b/transport/internet/splithttp/splithttp_test.go
 index 434108f..9f9a651 100644
 --- a/transport/internet/splithttp/splithttp_test.go
@@ -34982,84 +34931,6 @@ index 0000000..926112b
 +		check(backup)
 +	}
 +}
-diff --git a/app/observatory/burst/adaptive_test.go b/app/observatory/burst/adaptive_test.go
-new file mode 100644
-index 0000000..80bced9
---- /dev/null
-+++ b/app/observatory/burst/adaptive_test.go
-@@ -0,0 +1,72 @@
-+package burst
-+
-+import (
-+	"context"
-+	"testing"
-+	"testing/synctest"
-+	"time"
-+)
-+
-+func TestReserveSchedule(t *testing.T) {
-+	t.Setenv("XRAY_RESERVE_PREFIXES", "backup-,second-")
-+	synctest.Test(t, func(t *testing.T) {
-+		p := newReservePlan(&HealthPingSettings{Interval: 10 * time.Second, SamplingCount: 6})
-+		ctx, cancel := context.WithCancel(t.Context())
-+		defer cancel()
-+		calls := 0
-+		selectTags := func() ([]string, error) { return []string{"primary", "backup-1", "second-2"}, nil }
-+		p.result("primary", true, time.Now())
-+		go p.run(ctx, 10*time.Second, selectTags, func(tags []string) {
-+			if len(tags) != 2 || tags[0] != "backup-1" || tags[1] != "second-2" {
-+				t.Error(tags)
-+			}
-+			calls++
-+		})
-+		synctest.Wait()
-+		expect := func(n int) {
-+			t.Helper()
-+			synctest.Wait()
-+			if calls != n {
-+				t.Fatalf("получено %d, ожидалось %d", calls, n)
-+			}
-+		}
-+		time.Sleep(59 * time.Second)
-+		expect(0)
-+		time.Sleep(2 * time.Second)
-+		expect(1)
-+		p.result("backup-1", false, time.Now())
-+		expect(1)
-+		p.result("primary", false, time.Now())
-+		expect(2)
-+		p.result("primary", false, time.Now())
-+		expect(2)
-+		time.Sleep(30 * time.Second)
-+		expect(5)
-+		p.result("primary", true, time.Now())
-+		time.Sleep(39 * time.Second)
-+		expect(8)
-+		time.Sleep(49 * time.Second)
-+		expect(8)
-+		time.Sleep(2 * time.Second)
-+		expect(9)
-+		cancel()
-+		synctest.Wait()
-+		time.Sleep(time.Minute)
-+		expect(9)
-+	})
-+}
-+func TestReserveDisabled(t *testing.T) {
-+	t.Setenv("XRAY_RESERVE_PREFIXES", "")
-+	if newReservePlan(&HealthPingSettings{SamplingCount: 6}) != nil {
-+		t.Fatal("неожиданное включение")
-+	}
-+}
-+func TestReserveAllUnavailable(t *testing.T) {
-+	t.Setenv("XRAY_RESERVE_PREFIXES", "backup")
-+	p := newReservePlan(&HealthPingSettings{Interval: 10 * time.Second, SamplingCount: 6})
-+	now := time.Now()
-+	p.result("old", true, now)
-+	if !p.fast([]string{"new"}, now) || !p.fast(nil, now) || !p.fast([]string{"old"}, now.Add(2*time.Minute)) {
-+		t.Fatal("устаревший результат")
-+	}
-+}
 diff --git a/app/observatory/burst/healthping.go b/app/observatory/burst/healthping.go
 index b5cc021..0a15ecd 100644
 --- a/app/observatory/burst/healthping.go
@@ -35114,12 +34985,316 @@ index b5cc021..0a15ecd 100644
  			if rtt.value > 0 {
  				// should not put results when network is down
  				h.PutResult(rtt.handler, rtt.value)
+diff --git a/app/metrics/metrics.go b/app/metrics/metrics.go
+index 6d1cff7..698e307 100644
+--- a/app/metrics/metrics.go
++++ b/app/metrics/metrics.go
+@@ -207,11 +207,23 @@ func (p *MetricsHandler) observatoryStatus() interface{} {
+ 		return nil
+ 	}
+ 	observatoryFeature := feature.(extension.Observatory)
+-	resp := map[string]*observatory.OutboundStatus{}
++
+ 	if o, err := observatoryFeature.GetObservation(context.Background()); err != nil {
+ 		return err
+ 	} else {
+-		for _, x := range o.(*observatory.ObservationResult).GetStatus() {
++		return observationJSON(o.(*observatory.ObservationResult).GetStatus())
++	}
++}
++func observationJSON(statuses []*observatory.OutboundStatus) map[string]any {
++	type burstStatus struct {
++		*observatory.OutboundStatus
++		Alive bool `json:"alive"`
++	}
++	resp := make(map[string]any, len(statuses))
++	for _, x := range statuses {
++		if !x.Alive && x.HealthPing.GetAll() > 0 {
++			resp[x.OutboundTag] = burstStatus{x, false}
++		} else {
+ 			resp[x.OutboundTag] = x
+ 		}
+ 	}
+diff --git a/app/metrics/observatory_test.go b/app/metrics/observatory_test.go
+new file mode 100644
+index 0000000..d7a2e06
+--- /dev/null
++++ b/app/metrics/observatory_test.go
+@@ -0,0 +1,33 @@
++package metrics
++
++import (
++	"encoding/json"
++	"github.com/xtls/xray-core/app/observatory"
++	"testing"
++)
++
++func TestBurstStatusReportsFalse(t *testing.T) {
++	b, err := json.Marshal(observationJSON([]*observatory.OutboundStatus{
++		{OutboundTag: "dead", HealthPing: &observatory.HealthPingMeasurementResult{All: 1, Fail: 1}},
++		{OutboundTag: "empty", HealthPing: &observatory.HealthPingMeasurementResult{}},
++		{OutboundTag: "plain"}, {OutboundTag: "up", Alive: true},
++	}))
++	if err != nil {
++		t.Fatal(err)
++	}
++	var result map[string]struct {
++		Alive *bool `json:"alive"`
++	}
++	if err = json.Unmarshal(b, &result); err != nil {
++		t.Fatal(err)
++	}
++	if a := result["dead"].Alive; a == nil || *a {
++		t.Fatal(string(b))
++	}
++	if a := result["up"].Alive; a == nil || !*a {
++		t.Fatal(string(b))
++	}
++	if result["empty"].Alive != nil || result["plain"].Alive != nil {
++		t.Fatal(string(b))
++	}
++}
+diff --git a/app/observatory/burst/adaptive_test.go b/app/observatory/burst/adaptive_test.go
+new file mode 100644
+index 0000000..b5efbb5
+--- /dev/null
++++ b/app/observatory/burst/adaptive_test.go
+@@ -0,0 +1,73 @@
++package burst
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestReserveSchedule(t *testing.T) {
++	t.Setenv("XRAY_RESERVE_PREFIXES", "backup-,second-")
++	synctest.Test(t, func(t *testing.T) {
++		p := newReservePlan(&HealthPingSettings{Interval: 10 * time.Second, SamplingCount: 6})
++		ctx, cancel := context.WithCancel(t.Context())
++		defer cancel()
++		var calls atomic.Int64
++		selectTags := func() ([]string, error) { return []string{"primary", "backup-1", "second-2"}, nil }
++		p.result("primary", true, time.Now())
++		go p.run(ctx, 10*time.Second, selectTags, func(tags []string) {
++			if len(tags) != 2 || tags[0] != "backup-1" || tags[1] != "second-2" {
++				t.Error(tags)
++			}
++			calls.Add(1)
++		})
++		synctest.Wait()
++		expect := func(n int) {
++			t.Helper()
++			synctest.Wait()
++			if calls := calls.Load(); calls != int64(n) {
++				t.Fatalf("получено %d, ожидалось %d", calls, n)
++			}
++		}
++		time.Sleep(59 * time.Second)
++		expect(0)
++		time.Sleep(2 * time.Second)
++		expect(1)
++		p.result("backup-1", false, time.Now())
++		expect(1)
++		p.result("primary", false, time.Now())
++		expect(2)
++		p.result("primary", false, time.Now())
++		expect(2)
++		time.Sleep(30 * time.Second)
++		expect(5)
++		p.result("primary", true, time.Now())
++		time.Sleep(39 * time.Second)
++		expect(8)
++		time.Sleep(49 * time.Second)
++		expect(8)
++		time.Sleep(2 * time.Second)
++		expect(9)
++		cancel()
++		synctest.Wait()
++		time.Sleep(time.Minute)
++		expect(9)
++	})
++}
++func TestReserveDisabled(t *testing.T) {
++	t.Setenv("XRAY_RESERVE_PREFIXES", "")
++	if newReservePlan(&HealthPingSettings{SamplingCount: 6}) != nil {
++		t.Fatal("неожиданное включение")
++	}
++}
++func TestReserveAllUnavailable(t *testing.T) {
++	t.Setenv("XRAY_RESERVE_PREFIXES", "backup")
++	p := newReservePlan(&HealthPingSettings{Interval: 10 * time.Second, SamplingCount: 6})
++	now := time.Now()
++	p.result("old", true, now)
++	if !p.fast([]string{"new"}, now) || !p.fast(nil, now) || !p.fast([]string{"old"}, now.Add(2*time.Minute)) {
++		t.Fatal("устаревший результат")
++	}
++}
+diff --git a/app/observatory/burst/burstobserver.go b/app/observatory/burst/burstobserver.go
+index fbcbfdc..a2f07f6 100644
+--- a/app/observatory/burst/burstobserver.go
++++ b/app/observatory/burst/burstobserver.go
+@@ -40,22 +40,26 @@ func (o *Observer) createResult() []*observatory.OutboundStatus {
+ 	o.hp.access.Lock()
+ 	defer o.hp.access.Unlock()
+ 	for name, value := range o.hp.Results {
++		stats := value.getStatistics()
+ 		status := observatory.OutboundStatus{
+-			Alive:           value.getStatistics().All != value.getStatistics().Fail,
+-			Delay:           value.getStatistics().Average.Milliseconds(),
+-			LastErrorReason: "",
+-			OutboundTag:     name,
+-			LastSeenTime:    0,
+-			LastTryTime:     0,
++			Alive:        stats.All > stats.Fail,
++			Delay:        stats.Average.Milliseconds(),
++			OutboundTag:  name,
++			LastSeenTime: value.lastSeenTime,
++			LastTryTime:  value.lastTryTime,
+ 			HealthPing: &observatory.HealthPingMeasurementResult{
+-				All:       int64(value.getStatistics().All),
+-				Fail:      int64(value.getStatistics().Fail),
+-				Deviation: int64(value.getStatistics().Deviation),
+-				Average:   int64(value.getStatistics().Average),
+-				Max:       int64(value.getStatistics().Max),
+-				Min:       int64(value.getStatistics().Min),
++				All:       int64(stats.All),
++				Fail:      int64(stats.Fail),
++				Deviation: int64(stats.Deviation),
++				Average:   int64(stats.Average),
++				Max:       int64(stats.Max),
++				Min:       int64(stats.Min),
+ 			},
+ 		}
++		if !status.Alive && stats.All > 0 {
++			status.Delay = observatory.FailedProbeDelay
++			status.LastErrorReason = "all health ping samples failed"
++		}
+ 		result = append(result, &status)
+ 	}
+ 	return result
+diff --git a/app/observatory/burst/burstobserver_test.go b/app/observatory/burst/burstobserver_test.go
+new file mode 100644
+index 0000000..e65f677
+--- /dev/null
++++ b/app/observatory/burst/burstobserver_test.go
+@@ -0,0 +1,56 @@
++package burst
++
++import (
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestBurstProbeStatus(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		o := &Observer{hp: NewHealthPing(t.Context(), nil, &HealthPingConfig{SamplingCount: 2})}
++		o.hp.PutResult("test", rttFailed)
++		got := o.createResult()[0]
++		if got.LastSeenTime != 0 || got.LastTryTime != time.Now().Unix() {
++			t.Errorf("first probe failed: %v", got)
++		}
++
++		time.Sleep(time.Second)
++		o.hp.PutResult("test", 12*time.Millisecond)
++		seen := time.Now().Unix()
++		time.Sleep(time.Second)
++		o.hp.PutResult("test", rttFailed)
++		tried := time.Now().Unix()
++
++		// Reading the same samples later must not advance either clock.
++		time.Sleep(time.Second)
++		got = o.createResult()[0]
++		if !got.Alive || got.Delay != 12 || got.LastSeenTime != seen || got.LastTryTime != tried {
++			t.Errorf("mixed samples: %v", got)
++		}
++
++		// Evict the success from the RTT window, but keep its timestamp.
++		o.hp.PutResult("test", rttFailed)
++		tried = time.Now().Unix()
++		got = o.createResult()[0]
++		if got.Alive || got.Delay != 99999999 || got.LastErrorReason == "" ||
++			got.LastSeenTime != seen || got.LastTryTime != tried ||
++			got.HealthPing.All != 2 || got.HealthPing.Fail != 2 {
++			t.Errorf("all failed: %v", got)
++		}
++
++		time.Sleep(time.Hour)
++		got = o.createResult()[0]
++		if got.Alive || got.HealthPing.All != 0 || got.Delay != 0 || got.LastErrorReason != "" ||
++			got.LastSeenTime != seen || got.LastTryTime != tried {
++			t.Errorf("expired samples: %v", got)
++		}
++
++		o.hp.PutResult("test", 7*time.Millisecond)
++		got = o.createResult()[0]
++		if !got.Alive || got.Delay != 7 || got.LastErrorReason != "" ||
++			got.LastSeenTime != time.Now().Unix() || got.LastTryTime != got.LastSeenTime {
++			t.Errorf("recovered: %v", got)
++		}
++	})
++}
+diff --git a/app/observatory/burst/healthping_result.go b/app/observatory/burst/healthping_result.go
+index 6ba5720..73a9dd2 100644
+--- a/app/observatory/burst/healthping_result.go
++++ b/app/observatory/burst/healthping_result.go
+@@ -22,6 +22,10 @@ type HealthPingRTTS struct {
+ 	validity time.Duration
+ 	rtts     []*pingRTT
+ 
++	// Probe timestamps outlive the rolling RTT window.
++	lastTryTime  int64
++	lastSeenTime int64
++
+ 	lastUpdateAt time.Time
+ 	stats        *HealthPingStats
+ }
+@@ -67,6 +71,12 @@ func (h *HealthPingRTTS) Put(d time.Duration) {
+ 	now := time.Now()
+ 	h.rtts[h.idx].time = now
+ 	h.rtts[h.idx].value = d
++	if d != rttUntested {
++		h.lastTryTime = now.Unix()
++		if d != rttFailed {
++			h.lastSeenTime = h.lastTryTime
++		}
++	}
+ }
+ 
+ func (h *HealthPingRTTS) calcIndex(step int) int {
+diff --git a/app/observatory/observer.go b/app/observatory/observer.go
+index 29cc86f..237ecf0 100644
+--- a/app/observatory/observer.go
++++ b/app/observatory/observer.go
+@@ -25,6 +25,9 @@ import (
+ 	"google.golang.org/protobuf/proto"
+ )
+ 
++// FailedProbeDelay is the delay in milliseconds reported for a failed probe.
++const FailedProbeDelay = 99999999
++
+ type Observer struct {
+ 	config *Config
+ 	ctx    context.Context
+@@ -220,7 +223,7 @@ func (o *Observer) updateStatusForResult(outbound string, result *ProbeResult) {
+ 		status.LastErrorReason = ""
+ 	} else {
+ 		status.LastErrorReason = result.LastErrorReason
+-		status.Delay = 99999999
++		status.Delay = FailedProbeDelay
+ 	}
+ }
+ 
 diff --git a/common/icstats/upload.go b/common/icstats/upload.go
 new file mode 100644
-index 0000000..b93b460
+index 0000000..1720624
 --- /dev/null
 +++ b/common/icstats/upload.go
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,54 @@
 +package icstats
 +
 +import (
@@ -35128,6 +35303,8 @@ index 0000000..b93b460
 +)
 +
 +var (
++	UploadCancelled, UploadCancelledWaiting, UploadCancelledAccepted        atomic.Int64
++	UploadDuplicates, UploadClosedWaiting                                   atomic.Int64
 +	UploadPushes, UploadWaiting, UploadFull, UploadSlow, UploadTimeoutScale atomic.Int64
 +	UploadWaitNS, UploadMaxNS, UploadPeak, ReorderPeak, ReorderOverflow     atomic.Int64
 +)
@@ -35155,6 +35332,11 @@ index 0000000..b93b460
 +
 +func init() {
 +	metrics = append(metrics,
++		counter("infinity_xhttp_cancelled_total", "Отмены до приёма нового пакета.", &UploadCancelled),
++		counter("infinity_xhttp_cancelled_waiting_total", "Отмены при ожидании места.", &UploadCancelledWaiting),
++		counter("infinity_xhttp_cancelled_accepted_total", "Отмена обнаружена сразу после приёма пакета.", &UploadCancelledAccepted),
++		counter("infinity_xhttp_duplicates_total", "Повторные номера уже принятых пакетов.", &UploadDuplicates),
++		counter("infinity_xhttp_closed_waiting_total", "Очередь закрылась во время ожидания места.", &UploadClosedWaiting),
 +		counter("infinity_xhttp_push_total", "Попытки записи в очередь.", &UploadPushes),
 +		gauge("infinity_xhttp_push_active", "Незавершённые попытки записи.", &UploadWaiting),
 +		counter("infinity_xhttp_full_total", "Полная очередь перед записью.", &UploadFull),
@@ -35167,9 +35349,502 @@ index 0000000..b93b460
 +		metric{"infinity_xhttp_push_max_seconds", "gauge", "Максимальное время записи.", func() float64 { return time.Duration(UploadMaxNS.Load()).Seconds() }},
 +	)
 +}
+diff --git a/transport/internet/hysteria/dialer.go b/transport/internet/hysteria/dialer.go
+index a6eed34..cbad621 100644
+--- a/transport/internet/hysteria/dialer.go
++++ b/transport/internet/hysteria/dialer.go
+@@ -57,8 +57,8 @@ func (c *client) status() status {
+ 
+ func (c *client) close() {
+ 	c.conn.CloseWithError(closeErrCodeOK, "")
+-	c.tr.Close()
+ 	c.pktConn.Close()
++	c.tr.Close()
+ 	c.conn = nil
+ 	c.tr = nil
+ 	c.pktConn = nil
+@@ -182,8 +182,8 @@ func (c *client) dial(ctx context.Context) error {
+ 		if conn != nil {
+ 			_ = conn.CloseWithError(closeErrCodeProtocolError, "")
+ 		}
+-		_ = tr.Close()
+ 		_ = pktConn.Close()
++		_ = tr.Close()
+ 		return err
+ 	}
+ 	_ = resp.Body.Close()
+@@ -191,8 +191,8 @@ func (c *client) dial(ctx context.Context) error {
+ 	if resp.StatusCode != StatusAuthOK {
+ 		_ = rt.Close()
+ 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
+-		_ = tr.Close()
+ 		_ = pktConn.Close()
++		_ = tr.Close()
+ 		return errors.New("auth failed code ", resp.StatusCode)
+ 	}
+ 
+diff --git a/transport/internet/masque/dialer.go b/transport/internet/masque/dialer.go
+index 3a576ca..17eaf58 100644
+--- a/transport/internet/masque/dialer.go
++++ b/transport/internet/masque/dialer.go
+@@ -111,11 +111,11 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 	}
+ 	qconn, err := tr.Dial(ctx, udpAddr, gotlsConfig, quicConfig)
+ 	if err != nil {
+-		tr.Close()
+ 		pktConn.Close()
++		tr.Close()
+ 		return nil, err
+ 	}
+-	context.AfterFunc(qconn.Context(), func() { tr.Close(); pktConn.Close() })
++	context.AfterFunc(qconn.Context(), func() { pktConn.Close(); tr.Close() })
+ 
+ 	switch quicParams.Congestion {
+ 	case "reno":
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index b52f5a7..666622f 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -227,9 +227,12 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 
+ 				conn, err := tr.DialEarly(ctx, udpAddr, tlsCfg, cfg)
+ 				if err != nil {
++					// pktConn first: tr.Close() waits for the read from it to return, which with dialerProxy has no deadline
++					pktConn.Close()
++					tr.Close()
+ 					return nil, err
+ 				}
+-				context.AfterFunc(conn.Context(), func() { tr.Close(); pktConn.Close() })
++				context.AfterFunc(conn.Context(), func() { pktConn.Close(); tr.Close() })
+ 
+ 				switch quicParams.Congestion {
+ 				case "reno":
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+index 5ec3173..a00a236 100644
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -6,7 +6,6 @@ import (
+ 	"crypto/rand"
+ 	gotls "crypto/tls"
+ 	"encoding/base64"
+-	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"net/http"
+@@ -15,6 +14,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/apernet/quic-go"
+@@ -47,11 +47,9 @@ type requestHandler struct {
+ 
+ type httpSession struct {
+ 	uploadQueue *uploadQueue
+-	// for as long as the GET request is not opened by the client, this will be
+-	// open ("undone"), and the session may be expired within a certain TTL.
+-	// after the client connects, this becomes "done" and the session lives as
+-	// long as the GET request.
+-	isFullyConnected *done.Instance
++	// Один GET или таймер может забрать сессию.
++	isGETBound atomic.Bool
++	reap       *time.Timer
+ }
+ 
+ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+@@ -71,26 +69,22 @@ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+ 	}
+ 
+ 	s := &httpSession{
+-		uploadQueue:      NewUploadQueue(h.ln.config.GetNormalizedScMaxBufferedPosts()),
+-		isFullyConnected: done.New(),
++		uploadQueue: NewUploadQueue(h.ln.config.GetNormalizedScMaxBufferedPosts()),
+ 	}
+ 
+-	h.sessions.Store(sessionId, s)
+-
+-	shouldReap := done.New()
+-	go func() {
+-		time.Sleep(30 * time.Second)
+-		shouldReap.Close()
+-	}()
+-	go func() {
+-		select {
+-		case <-shouldReap.Wait():
+-			h.sessions.Delete(sessionId)
++	// Таймер и GET конкурируют за право завершить ожидание первой привязки.
++	s.reap = time.AfterFunc(30*time.Second, func() {
++		h.sessionMu.Lock()
++		expired := s.isGETBound.CompareAndSwap(false, true)
++		if expired {
++			h.sessions.CompareAndDelete(sessionId, s)
++		}
++		h.sessionMu.Unlock()
++		if expired {
+ 			s.uploadQueue.Close()
+-		case <-s.isFullyConnected.Wait():
+ 		}
+-	}()
+-
++	})
++	h.sessions.Store(sessionId, s)
+ 	return s
+ }
+ 
+@@ -209,7 +203,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 				Reader:         request.Body,
+ 				ResponseWriter: writer,
+ 			}
+-			err = currentSession.uploadQueue.Push(Packet{
++			err = currentSession.uploadQueue.pushContext(request.Context(), Packet{
+ 				Reader: httpSC,
+ 			})
+ 			if err != nil {
+@@ -333,11 +327,15 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			return
+ 		}
+ 
+-		err = currentSession.uploadQueue.Push(Packet{
++		err = currentSession.uploadQueue.pushContext(request.Context(), Packet{
+ 			Payload: payload,
+ 			Seq:     seq,
+ 		})
+ 		if err != nil {
++			if request.Context().Err() != nil {
++				writer.WriteHeader(http.StatusRequestTimeout)
++				return
++			}
+ 			errors.LogInfoInner(context.Background(), err, "failed to upload (PushPayload)")
+ 			writer.WriteHeader(http.StatusInternalServerError)
+ 			return
+@@ -351,10 +349,22 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 		writer.WriteHeader(http.StatusOK)
+ 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
+ 		if sessionId != "" {
++			if !currentSession.isGETBound.CompareAndSwap(false, true) {
++				errors.LogInfo(context.Background(), "duplicate GET request on session")
++				writer.WriteHeader(http.StatusForbidden)
++				return
++			}
+ 			// after GET is done, the connection is finished. disable automatic
+ 			// session reaping, and handle it in defer
+-			currentSession.isFullyConnected.Close()
+-			defer h.sessions.Delete(sessionId)
++			if currentSession.reap != nil {
++				currentSession.reap.Stop()
++			}
++
++			defer h.sessions.CompareAndDelete(sessionId, currentSession)
++			if currentSession.uploadQueue.closed.Done() {
++				writer.WriteHeader(http.StatusGone)
++				return
++			}
+ 		}
+ 
+ 		// magic header instructs nginx + apache to not buffer response body
+@@ -387,8 +397,11 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			remoteAddr: remoteAddr,
+ 			localAddr:  localAddr,
+ 		}
++		var stopped <-chan struct{}
+ 		if sessionId != "" { // if not stream-one
+ 			conn.reader = currentSession.uploadQueue
++			stopped = currentSession.uploadQueue.closed.Wait()
++
+ 		}
+ 
+ 		h.ln.addConn(stat.Connection(&conn))
+@@ -397,6 +410,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 		select {
+ 		case <-request.Context().Done():
+ 		case <-httpSC.Wait():
++		case <-stopped:
+ 		}
+ 
+ 		conn.Close()
+@@ -408,6 +422,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ type httpServerConn struct {
+ 	sync.Mutex
++	writing   atomic.Bool
++	closeOnce sync.Once
++	closeErr  error
+ 	*done.Instance
+ 	io.Reader // no need to Close request.Body
+ 	http.ResponseWriter
+@@ -416,6 +433,8 @@ type httpServerConn struct {
+ func (c *httpServerConn) Write(b []byte) (int, error) {
+ 	c.Lock()
+ 	defer c.Unlock()
++	c.writing.Store(true)
++	defer c.writing.Store(false)
+ 	if c.Done() {
+ 		return 0, io.ErrClosedPipe
+ 	}
+@@ -427,9 +446,15 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
+ }
+ 
+ func (c *httpServerConn) Close() error {
+-	c.Lock()
+-	defer c.Unlock()
+-	return c.Instance.Close()
++	c.closeOnce.Do(func() {
++		c.closeErr = c.Instance.Close()
++		if c.writing.Load() {
++			_ = http.NewResponseController(c.ResponseWriter).SetWriteDeadline(time.Now())
++		}
++		c.Lock()
++		c.Unlock()
++	})
++	return c.closeErr
+ }
+ 
+ type Listener struct {
+@@ -526,6 +551,10 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+ 			_ = pktConn.Close()
+ 		}()
+ 	} else {
++		// РџСЂРѕРІРµСЂСЏРµРј РїР°СЂР°РјРµС‚СЂС‹ РґРѕ РѕС‚РєСЂС‹С‚РёСЏ СЃРѕРєРµС‚Р°.
++		if _, err := l.config.serverHTTP2Config(); err != nil {
++			return nil, err
++		}
+ 		var addr net.Addr
+ 		if port == net.Port(0) { // unix
+ 			addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
+@@ -556,12 +585,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+ 
+ 		handler.localAddr = l.listener.Addr()
+ 
+-		var http2Config *http.HTTP2Config
+-		if len(l.config.H2Params) > 0 {
+-			http2Config = new(http.HTTP2Config)
+-			if err := json.Unmarshal(l.config.H2Params, http2Config); err != nil {
+-				return nil, errors.New("failed to parse HTTP2Config").Base(err)
+-			}
++		http2Config, err := l.config.serverHTTP2Config()
++		if err != nil {
++			return nil, err
+ 		}
+ 
+ 		// server can handle both plaintext HTTP/1.1 and h2c
+@@ -575,6 +601,11 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+ 			Protocols:         protocols,
+ 			HTTP2:             http2Config,
+ 		}
++		if l.config.h2FlowOn() {
++			fl := &flowListener{Listener: l.listener, up: flowDefault, down: flowDefault, sendWindow: l.config.h2SendWindow(), noQueueCuts: l.config.GetH2Flow().GetNoQueueCuts()}
++			fl.connWindow = h2ConnWindow(l.server.HTTP2)
++			l.listener = fl
++		}
+ 		go func() {
+ 			if err := l.server.Serve(l.listener); err != nil {
+ 				errors.LogErrorInner(ctx, err, "failed to serve HTTP for XHTTP")
+diff --git a/transport/internet/splithttp/hub_close_test.go b/transport/internet/splithttp/hub_close_test.go
+new file mode 100644
+index 0000000..cf25562
+--- /dev/null
++++ b/transport/internet/splithttp/hub_close_test.go
+@@ -0,0 +1,106 @@
++package splithttp
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/signal/done"
++)
++
++type closeLifecycleWriter struct {
++	http.ResponseWriter
++	writeStarted    chan struct{}
++	allowWrite      chan struct{}
++	deadlineStarted chan struct{}
++	allowDeadline   chan struct{}
++	writeOnce       sync.Once
++	deadlineOnce    sync.Once
++	deadlineCalls   atomic.Int32
++	handlerReturned atomic.Bool
++	lateDeadline    atomic.Bool
++}
++
++func (w *closeLifecycleWriter) Write(p []byte) (int, error) {
++	close(w.writeStarted)
++	<-w.allowWrite
++	return w.ResponseWriter.Write(p)
++}
++
++func (w *closeLifecycleWriter) Flush() {
++	w.ResponseWriter.(http.Flusher).Flush()
++}
++
++func (w *closeLifecycleWriter) SetWriteDeadline(time.Time) error {
++	if w.deadlineCalls.Add(1) == 1 {
++		close(w.deadlineStarted)
++		<-w.allowDeadline
++	}
++	if w.handlerReturned.Load() {
++		w.lateDeadline.Store(true)
++	}
++	w.writeOnce.Do(func() { close(w.allowWrite) })
++	return nil
++}
++
++func TestConcurrentCloseWaitsForDeadline(t *testing.T) {
++	w := &closeLifecycleWriter{
++		writeStarted: make(chan struct{}), allowWrite: make(chan struct{}),
++		deadlineStarted: make(chan struct{}), allowDeadline: make(chan struct{}),
++	}
++	connection := make(chan *httpServerConn, 1)
++	handlerDone := make(chan struct{})
++	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
++		w.ResponseWriter = writer
++		writer.WriteHeader(http.StatusOK)
++		writer.(http.Flusher).Flush()
++		conn := &httpServerConn{Instance: done.New(), Reader: strings.NewReader(""), ResponseWriter: w}
++		connection <- conn
++		go func() { _, _ = conn.Write([]byte("download")) }()
++		<-conn.Wait()
++		select {
++		case <-w.deadlineStarted:
++		case <-request.Context().Done():
++		}
++		_ = conn.Close()
++		w.handlerReturned.Store(true)
++		close(handlerDone)
++	}))
++	defer server.Close()
++	defer func() {
++		w.deadlineOnce.Do(func() { close(w.allowDeadline) })
++		w.writeOnce.Do(func() { close(w.allowWrite) })
++	}()
++	response, err := server.Client().Get(server.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer response.Body.Close()
++	conn := <-connection
++	<-w.writeStarted
++	externalCloseDone := make(chan struct{})
++	go func() { _ = conn.Close(); close(externalCloseDone) }()
++	select {
++	case <-w.deadlineStarted:
++	case <-time.After(time.Second):
++		t.Fatal("Close waited for the blocked writer without interrupting it")
++	}
++	responseDone := make(chan struct{})
++	go func() { _, _ = io.Copy(io.Discard, response.Body); close(responseDone) }()
++	select {
++	case <-responseDone:
++	case <-time.After(time.Second):
++	}
++	w.deadlineOnce.Do(func() { close(w.allowDeadline) })
++	<-externalCloseDone
++	<-handlerDone
++	<-responseDone
++	if w.lateDeadline.Load() {
++		t.Fatal("deadline call outlived ServeHTTP during concurrent Close")
++	}
++}
+diff --git a/transport/internet/splithttp/session_bound_test.go b/transport/internet/splithttp/session_bound_test.go
+new file mode 100644
+index 0000000..748c1d7
+--- /dev/null
++++ b/transport/internet/splithttp/session_bound_test.go
+@@ -0,0 +1,34 @@
++package splithttp
++
++import (
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++)
++
++func TestXHTTPBoundGET(t *testing.T) {
++	c := &Config{Mode: "packet-up"}
++	h := requestHandler{config: c, path: "/", ln: &Listener{config: c}, sessionMu: &sync.Mutex{}}
++	s := &httpSession{uploadQueue: NewUploadQueue(30)}
++	s.isGETBound.Store(true)
++
++	h.sessions.Store("active", s)
++	var wg sync.WaitGroup
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			r := httptest.NewRequest("GET", "/active?x_padding="+strings.Repeat("X", 200), nil)
++			w := httptest.NewRecorder()
++			h.ServeHTTP(w, r)
++			if w.Code != 403 {
++				t.Errorf("status %d", w.Code)
++			}
++		}()
++	}
++	wg.Wait()
++	if v, ok := h.sessions.Load("active"); !ok || v != s || s.uploadQueue.closed.Done() {
++		t.Fatal("session changed")
++	}
++}
+diff --git a/transport/internet/splithttp/upload_cancel_test.go b/transport/internet/splithttp/upload_cancel_test.go
+new file mode 100644
+index 0000000..03baca1
+--- /dev/null
++++ b/transport/internet/splithttp/upload_cancel_test.go
+@@ -0,0 +1,43 @@
++package splithttp
++
++import (
++	"context"
++
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestUploadCancelledHEAD(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		c := &Config{Mode: "packet-up", UplinkHTTPMethod: "HEAD"}
++		h := requestHandler{config: c, path: "/", ln: &Listener{config: c}, sessionMu: &sync.Mutex{}}
++		s := &httpSession{uploadQueue: NewUploadQueue(30)}
++		h.sessions.Store("active", s)
++		for i := 0; i < 30; i++ {
++			if err := s.uploadQueue.Push(Packet{Seq: uint64(i), Payload: []byte{1}}); err != nil {
++				t.Fatal(err)
++			}
++		}
++		ctx, cancel := context.WithCancel(t.Context())
++		r := httptest.NewRequest("HEAD", "/active/30?x_padding="+strings.Repeat("X", 200), strings.NewReader("a")).WithContext(ctx)
++		w := httptest.NewRecorder()
++		exit := make(chan struct{})
++		go func() { h.ServeHTTP(w, r); close(exit) }()
++		synctest.Wait()
++		time.Sleep(10 * time.Second)
++		cancel()
++		synctest.Wait()
++		select {
++		case <-exit:
++			if w.Code != 408 || !s.uploadQueue.closed.Done() {
++				t.Fatal(w.Code)
++			}
++		default:
++			t.Fatal("обработчик не завершён")
++		}
++	})
++}
 diff --git a/transport/internet/splithttp/upload_metrics_test.go b/transport/internet/splithttp/upload_metrics_test.go
 new file mode 100644
-index 0000000..3326a74
+index 0000000..b2a7a7f
 --- /dev/null
 +++ b/transport/internet/splithttp/upload_metrics_test.go
 @@ -0,0 +1,44 @@
@@ -35190,7 +35865,7 @@ index 0000000..3326a74
 +		}
 +		full, slow, active := icstats.UploadFull.Load(), icstats.UploadTimeoutScale.Load(), icstats.UploadWaiting.Load()
 +		ch := make(chan error, 1)
-+		go func() { ch <- q.Push(Packet{}) }()
++		go func() { ch <- q.Push(Packet{Seq: 1}) }()
 +		synctest.Wait()
 +		if icstats.UploadWaiting.Load() != active+1 || icstats.UploadFull.Load() != full+1 {
 +			t.Fatal("ожидание не учтено")
@@ -35218,46 +35893,446 @@ index 0000000..3326a74
 +	}
 +}
 diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
-index 8f4a076..6d582cb 100644
+index 8f4a076..990e9a9 100644
 --- a/transport/internet/splithttp/upload_queue.go
 +++ b/transport/internet/splithttp/upload_queue.go
-@@ -5,8 +5,10 @@ package splithttp
+@@ -5,10 +5,14 @@ package splithttp
  
  import (
  	"container/heap"
-+	"github.com/xtls/xray-core/common/icstats"
++	"context"
  	"io"
++	"sync"
  	"sync/atomic"
 +	"time"
  
  	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/icstats"
  	"github.com/xtls/xray-core/common/signal/done"
-@@ -41,8 +43,17 @@ func (h *uploadQueue) Push(p Packet) error {
- 	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
- 		return errors.New("h.reader already exists")
- 	}
-+	icstats.UploadPushes.Add(1)
-+	depth := len(h.pushedPackets)
-+	if depth == cap(h.pushedPackets) {
-+		icstats.UploadFull.Add(1)
+ )
+ 
+@@ -25,10 +29,19 @@ type uploadQueue struct {
+ 	nextSeq       uint64
+ 	maxPackets    int
+ 	closed        *done.Instance
++	// Единственный читатель держит остаток отдельно от ещё не прочитанных пакетов.
++	partial []byte
++	// Под одной блокировкой фиксируем приём пакета и его номер. Сеть и ожидание вне блокировки.
++	mu       sync.Mutex
++	accepted map[uint64]struct{}
++	space    chan struct{}
+ }
+ 
+ func NewUploadQueue(maxPackets int) *uploadQueue {
+-	return &uploadQueue{
++	if maxPackets < 1 {
++		maxPackets = 1
 +	}
-+	icstats.RaisePeak(&icstats.UploadPeak, int64(depth))
++	return &uploadQueue{accepted: make(map[uint64]struct{}),
+ 		pushedPackets: make(chan Packet, maxPackets),
+ 		heap:          uploadHeap{},
+ 		nextSeq:       0,
+@@ -38,22 +51,90 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
+ }
+ 
+ func (h *uploadQueue) Push(p Packet) error {
+-	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
+-		return errors.New("h.reader already exists")
+-	}
+-	select {
+-	case h.pushedPackets <- p: // no panic
++	return h.pushContext(context.Background(), p)
++}
++
++func (h *uploadQueue) pushContext(ctx context.Context, p Packet) error {
++	icstats.UploadPushes.Add(1)
 +	icstats.UploadWaiting.Add(1)
 +	defer icstats.FinishUploadWait(time.Now())
- 	select {
--	case h.pushedPackets <- p: // no panic
-+	case h.pushedPackets <- p:
-+		icstats.RaisePeak(&icstats.UploadPeak, int64(len(h.pushedPackets))) // no panic
++	waited := false
++	for {
++		h.mu.Lock()
  		if h.closed.Done() {
++			h.mu.Unlock()
++			if waited {
++				icstats.UploadClosedWaiting.Add(1)
++			}
  			return errors.New("packet queue closed")
  		}
-@@ -102,7 +113,9 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+-		return nil
+-	case <-h.closed.Wait():
+-		return errors.New("packet queue closed")
++		if h.reader.Load() != nil || (p.Reader != nil && len(h.accepted) > 0) {
++			h.mu.Unlock()
++			return errors.New("h.reader already exists")
++		}
++		if p.Reader == nil {
++			if _, seen := h.accepted[p.Seq]; seen || p.Seq < h.nextSeq {
++				h.mu.Unlock()
++				icstats.UploadDuplicates.Add(1)
++				return nil
++			}
++		}
++		if err := ctx.Err(); err != nil {
++			// Непринятый номер оставил бы разрыв. Завершаем только эту сессию.
++			h.closed.Close()
++			h.mu.Unlock()
++			icstats.UploadCancelled.Add(1)
++			if waited {
++				icstats.UploadCancelledWaiting.Add(1)
++			}
++			return err
++		}
++		select {
++		case h.pushedPackets <- p:
++			if p.Reader != nil {
++				h.reader.Store(p.Reader)
++			} else {
++				h.accepted[p.Seq] = struct{}{}
++			}
++			depth := len(h.pushedPackets)
++			h.mu.Unlock()
++			icstats.RaisePeak(&icstats.UploadPeak, int64(depth))
++			if ctx.Err() != nil {
++				icstats.UploadCancelledAccepted.Add(1)
++			}
++			return nil
++		default:
++		}
++		if !waited {
++			icstats.UploadFull.Add(1)
++			waited = true
++		}
++		if h.space == nil {
++			h.space = make(chan struct{})
++		}
++		space := h.space
++		h.mu.Unlock()
++		select {
++		case <-space:
++		case <-ctx.Done():
++		case <-h.closed.Wait():
++		}
+ 	}
+ }
+ 
++func (h *uploadQueue) wakeWriters() {
++	h.mu.Lock()
++	if h.space != nil {
++		close(h.space)
++		h.space = nil
++	}
++	h.mu.Unlock()
++}
++
+ func (h *uploadQueue) Close() error {
++	h.mu.Lock()
+ 	h.closed.Close()
++	h.mu.Unlock()
+ 	if reader := h.reader.Load(); reader != nil {
+ 		return reader.Close()
+ 	}
+@@ -69,9 +150,19 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 		return 0, io.EOF
+ 	}
+ 
++	if len(h.partial) > 0 {
++		n := copy(b, h.partial)
++		h.partial = h.partial[n:]
++		if len(h.partial) == 0 {
++			h.partial = nil
++		}
++		return n, nil
++	}
++
+ 	if len(h.heap) == 0 {
+ 		select {
+ 		case p := <-h.pushedPackets:
++			h.wakeWriters()
+ 			if p.Reader != nil {
+ 				return p.Reader.Read(b)
+ 			}
+@@ -86,23 +177,23 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 		n := 0
+ 
+ 		if packet.Seq == h.nextSeq {
+-			copy(b, packet.Payload)
+-			n = min(len(b), len(packet.Payload))
+-
++			n = copy(b, packet.Payload)
+ 			if n < len(packet.Payload) {
+-				// partial read
+-				packet.Payload = packet.Payload[n:]
+-				heap.Push(&h.heap, packet)
+-			} else {
+-				h.nextSeq = packet.Seq + 1
++				h.partial = packet.Payload[n:]
+ 			}
+-
++			h.mu.Lock()
++			delete(h.accepted, packet.Seq)
++			h.nextSeq = packet.Seq + 1
++			h.mu.Unlock()
+ 			return n, nil
+ 		}
  
  		// misordered packet
  		if packet.Seq > h.nextSeq {
+-			if len(h.heap) > h.maxPackets {
 +			icstats.RaisePeak(&icstats.ReorderPeak, int64(len(h.heap)+1))
- 			if len(h.heap) > h.maxPackets {
++			if len(h.heap) >= h.maxPackets {
 +				icstats.ReorderOverflow.Add(1)
++				h.Close()
  				// the "reassembly buffer" is too large, and we want to
  				// constrain memory usage somehow. let's tear down the
  				// connection, and hope the application retries.
+@@ -111,6 +202,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 			heap.Push(&h.heap, packet)
+ 			select {
+ 			case p := <-h.pushedPackets:
++				h.wakeWriters()
+ 				heap.Push(&h.heap, p)
+ 			case <-h.closed.Wait():
+ 				return 0, io.EOF
+@@ -138,6 +230,7 @@ func (h *uploadHeap) Pop() any {
+ 	old := *h
+ 	n := len(old)
+ 	x := old[n-1]
++	old[n-1] = Packet{}
+ 	*h = old[0 : n-1]
+ 	return x
+ }
+diff --git a/transport/internet/splithttp/upload_queue_test.go b/transport/internet/splithttp/upload_queue_test.go
+index 8185cd8..ac53a8f 100644
+--- a/transport/internet/splithttp/upload_queue_test.go
++++ b/transport/internet/splithttp/upload_queue_test.go
+@@ -1,6 +1,7 @@
+ package splithttp_test
+ 
+ import (
++	"bytes"
+ 	"testing"
+ 
+ 	"github.com/xtls/xray-core/common"
+@@ -20,3 +21,40 @@ func Test_regression_readzero(t *testing.T) {
+ 		t.Error("n=", n)
+ 	}
+ }
++
++func Test_UploadQueueDropsDuplicateSeq(t *testing.T) {
++	q := NewUploadQueue(10)
++	a := bytes.Repeat([]byte{'a'}, 16384)
++	b := make([]byte, 16384)
++	for i := range b {
++		b[i] = byte(i % 251)
++	}
++	// a client may resend seq 1 when a CDN in front of the server answers 502/504
++	q.Push(Packet{Payload: b, Seq: 1})
++	q.Push(Packet{Payload: bytes.Clone(b), Seq: 1})
++	q.Push(Packet{Payload: a, Seq: 0})
++
++	want := append(bytes.Clone(a), b...)
++	got := make([]byte, 0, len(want))
++	buf := make([]byte, 8192)
++	for len(got) < len(want) {
++		n, err := q.Read(buf)
++		common.Must(err)
++		got = append(got, buf[:n]...)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatal("stream corrupted")
++	}
++
++	q.Push(Packet{Payload: bytes.Clone(b), Seq: 1})
++	q.Push(Packet{Payload: []byte("c"), Seq: 2})
++	n, err := q.Read(buf)
++	common.Must(err)
++	for n == 0 {
++		n, err = q.Read(buf)
++		common.Must(err)
++	}
++	if string(buf[:n]) != "c" {
++		t.Fatal("read a consumed seq again")
++	}
++}
+diff --git a/transport/internet/splithttp/upload_regression_test.go b/transport/internet/splithttp/upload_regression_test.go
+new file mode 100644
+index 0000000..4ea5ea4
+--- /dev/null
++++ b/transport/internet/splithttp/upload_regression_test.go
+@@ -0,0 +1,176 @@
++package splithttp
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/common/icstats"
++)
++
++func TestUploadCancelledTransport(t *testing.T) {
++	for _, proto := range []int{1, 2} {
++		t.Run(fmt.Sprintf("HTTP%d", proto), func(t *testing.T) {
++			c := &Config{Mode: "packet-up", UplinkHTTPMethod: "HEAD"}
++			h := &requestHandler{config: c, path: "/", ln: &Listener{config: c}, sessionMu: &sync.Mutex{}}
++			q := NewUploadQueue(1)
++			if err := q.Push(Packet{Payload: []byte{1}}); err != nil {
++				t.Fatal(err)
++			}
++			h.sessions.Store("active", &httpSession{uploadQueue: q})
++			result := make(chan int, 1)
++			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				h.ServeHTTP(w, r)
++				result <- r.ProtoMajor
++			}))
++			server.EnableHTTP2 = proto == 2
++			server.StartTLS()
++			defer server.Close()
++			defer q.Close()
++			ctx, cancel := context.WithCancel(t.Context())
++			defer cancel()
++			req, err := http.NewRequestWithContext(ctx, "HEAD", server.URL+"/active/1?x_padding="+strings.Repeat("X", 200), nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			blocked, aborted := icstats.UploadFull.Load(), icstats.UploadCancelledWaiting.Load()
++			finished := make(chan error, 1)
++			go func() {
++				resp, err := server.Client().Do(req)
++				if resp != nil {
++					resp.Body.Close()
++				}
++				finished <- err
++			}()
++			deadline := time.Now().Add(4 * time.Second)
++			for icstats.UploadFull.Load() == blocked {
++				if time.Now().After(deadline) {
++					t.Fatal("не достигнута полная очередь")
++				}
++				time.Sleep(time.Millisecond)
++			}
++			cancel()
++			select {
++			case n := <-result:
++				if n != proto {
++					t.Fatal(n)
++				}
++			case <-time.After(3 * time.Second):
++				t.Fatal("нет реакции на отмену")
++			}
++			if <-finished == nil || !q.closed.Done() || icstats.UploadCancelledWaiting.Load() != aborted+1 {
++				t.Fatal("потеря отмены")
++			}
++		})
++	}
++}
++
++func TestUploadDuplicateStorm(t *testing.T) {
++	q := NewUploadQueue(30)
++	defer q.Close()
++	const count = 30
++	var wg sync.WaitGroup
++	for i := count - 1; i >= 0; i-- {
++		for j := 0; j < 20; j++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				if err := q.Push(Packet{Seq: uint64(i), Payload: bytes.Repeat([]byte{byte(i)}, 100)}); err != nil {
++					t.Error(err)
++				}
++			}()
++		}
++	}
++	wg.Wait()
++	if len(q.pushedPackets) != count {
++		t.Fatal(len(q.pushedPackets))
++	}
++	var b [1]byte
++	for i := 0; i < count*100; i++ {
++		if n, err := q.Read(b[:]); err != nil || n != 1 || b[0] != byte(i/100) {
++			t.Fatal(i, n, err)
++		}
++		if i%100 == 0 {
++			if err := q.Push(Packet{Seq: uint64(i / 100), Payload: []byte{0xff}}); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if q.partial != nil || len(q.accepted) != 0 || len(q.heap) != 0 || len(q.pushedPackets) != 0 {
++		t.Fatal("остатки в очереди")
++	}
++}
++
++func TestUploadCancelAfterAccept(t *testing.T) {
++	q := NewUploadQueue(1)
++	defer q.Close()
++	ctx, cancel := context.WithCancel(t.Context())
++	if err := q.pushContext(ctx, Packet{Payload: []byte("ab")}); err != nil {
++		t.Fatal(err)
++	}
++	cancel()
++	if err := q.pushContext(ctx, Packet{Payload: []byte("ab")}); err != nil {
++		t.Fatal(err)
++	}
++	var dst [2]byte
++	if _, err := io.ReadFull(q, dst[:]); err != nil || string(dst[:]) != "ab" {
++		t.Fatal(err, dst)
++	}
++}
++
++func TestUploadWakeAll(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(1)
++		defer q.Close()
++		if err := q.Push(Packet{}); err != nil {
++			t.Fatal(err)
++		}
++		ctx, cancel := context.WithCancel(t.Context())
++		before := icstats.UploadWaiting.Load()
++		var wg sync.WaitGroup
++		for i := 1; i <= 64; i++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				c := t.Context()
++				if i == 1 {
++					c = ctx
++				}
++				if q.pushContext(c, Packet{Seq: uint64(i)}) == nil {
++					t.Error("принят пакет после разрыва")
++				}
++			}()
++		}
++		synctest.Wait()
++		if icstats.UploadWaiting.Load() != before+64 {
++			t.Fatal("ожидание")
++		}
++		cancel()
++		wg.Wait()
++		if icstats.UploadWaiting.Load() != before {
++			t.Fatal("остались обработчики")
++		}
++	})
++}
++
++func TestXHTTPBoundExpiry(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		c := &Config{}
++		h := requestHandler{ln: &Listener{config: c}, sessionMu: &sync.Mutex{}}
++		s := h.upsertSession("unused")
++		time.Sleep(31 * time.Second)
++		synctest.Wait()
++		if !s.uploadQueue.closed.Done() || s == h.upsertSession("unused") {
++			t.Fatal("не удалена сессия")
++		}
++		h.upsertSession("unused").reap.Stop()
++	})
++}

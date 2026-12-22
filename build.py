@@ -80,14 +80,14 @@ def go_environment(release, target=None):
 def checks(source, release, full=False):
     env = go_environment(release)
     tags = ",".join(release["build_tags"])
-    packages = ["./common/icstats", "./app/observatory/burst", "./common/icusers", "./app/dispatcher", "./common/mux", "./app/proxyman/inbound",
+    packages = ["./app/metrics", "./common/icstats", "./app/observatory/burst", "./common/icusers", "./app/dispatcher", "./common/mux", "./app/proxyman/inbound",
                 "./transport/internet/reality", "./transport/internet/tls", "./proxy/hysteria"]
     run(["go", "vet", "-tags", tags, *packages], cwd=source, env=env)
     run(["go", "test", "-tags", tags, "-count=1", "-timeout=3m", *packages], cwd=source, env=env)
     # В infra/conf уже есть предупреждения vet по protobuf; здесь проверяется парсер.
     run(["go", "test", "-vet=off", "-tags", tags, "./infra/conf", "-run", "^TestXHTTPH2Flow$", "-count=1", "-timeout=60s"], cwd=source, env=env)
     run(["go", "test", "-tags", tags, "./main", "-run", "^TestShutdown", "-count=1", "-timeout=90s"], cwd=source, env=env)
-    run(["go", "test", "-tags", tags, "./transport/internet/splithttp", "-run", "^TestUploadMetrics", "-count=1", "-timeout=60s"], cwd=source, env=env)
+    run(["go", "test", "-tags", tags, "./transport/internet/splithttp", "-run", "^Test(Upload|_UploadQueue|ConcurrentClose|XHTTPBound)", "-count=1", "-timeout=60s"], cwd=source, env=env)
     if full:
         run(["go", "test", "-tags", tags, "./transport/internet/splithttp", "-run",
              "Test(H2|Flow)|TestFrameParserChunking|TestRewriteInitialWindow|FuzzFlow",

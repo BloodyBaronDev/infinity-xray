@@ -52,6 +52,10 @@ Replaces the Xray inside [Remnawave Node](https://github.com/remnawave/node) wit
 0.3.0 on a production node behind a CDN: "free" at 5 Mbit/s measured 4.8–4.9, regular at 13 Mbit/s measured 12.4–12.6, "unlimited" reached 72 Mbit/s over 3 streams; removing a key from the list restored the 13 Mbit/s limit.
 Small samples, partly on earlier builds. Details and caveats: [TEST_RESULTS.md](TEST_RESULTS.md) (in Russian) and [reports](reports/).
 
+## Локальная версия 0.3.4
+
+Для локальной сборки используйте `python build.py build` или `python build.py image`. Готовый локальный образ имеет тег `infinity-xray:0.3.4-node3.4.6`. Команды установки ниже относятся к опубликованной версии 0.3.3.
+
 ## 🐳 Install
 
 The `ghcr.io/bloodybarondev/infinity-xray` image is built on `remnawave/node:3.4.6`. Only the service's `image` changes: ports, panel secret, volumes and everything else stay as they are.
@@ -211,5 +215,17 @@ All in Russian. Found a bug or have a question? Open an [issue](https://github.c
 ### Проверки резервных маршрутов и очереди XHTTP
 
 При включённом режиме `burstObservatory` сначала проверяет все выходы. Основные проверяются как обычно. Для резерва задайте, например, `XRAY_RESERVE_PREFIXES=backup-,spare-`. При успешных основных пробах резерв проверяется один раз за окно `interval × sampling`. После отказа ранее доступного основного выхода или при отсутствии успешных основных проб резерв перепроверяется сразу, затем раз в `interval`. После восстановления частота снижается по окончании окна после сбоя. При `sampling=1` режим не действует. Порог выбора балансировщика остаётся прежним. Последний результат резерва может устареть до следующей пробы.
+
+В версии 0.3.4 при отмене запроса до приёма нового пакета XHTTP закрывает соответствующую сессию. Это исключает ожидание пропущенного номера. Уже принятые номера подтверждаются без повторной передачи данных приложению. Клиенту может понадобиться переподключение. Если два GET используют одну активную сессию, повторный запрос получает 403.
+
+| Счётчик в `/metrics` | Что учитывается |
+|---|---|
+| `infinity_xhttp_cancelled_total` | Отмена до приёма нового пакета |
+| `infinity_xhttp_cancelled_waiting_total` | Часть отмен, произошедших во время ожидания места |
+| `infinity_xhttp_cancelled_accepted_total` | Отмена обнаружена при проверке непосредственно после записи в канал |
+| `infinity_xhttp_duplicates_total` | Повтор ранее принятого номера |
+| `infinity_xhttp_closed_waiting_total` | Очередь закрылась, пока запись ожидала места |
+
+Счётчики относятся ко всему процессу. Для одной операции возможны пересечения. Код 499 регистрирует обратный прокси, поэтому совпадение суммарных чисел не ожидается.
 
 В локальном `/metrics` метрики `infinity_xhttp_*` показывают число попыток записи и незавершённых операций, суммарную и максимальную длительность записи, число записей от 1 и 10 секунд, наблюдаемый максимум глубины канала и буфера переупорядочения, случаи полного канала и превышения лимита переупорядочения. Показатели общие для процесса. Полный канал в момент наблюдения сам по себе не доказывает задержку. Сопоставляйте прирост счётчиков с ошибками HTTP за тот же интервал.
