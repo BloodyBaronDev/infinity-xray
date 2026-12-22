@@ -35313,10 +35313,10 @@ index 29cc86f..237ecf0 100644
  
 diff --git a/common/icstats/upload.go b/common/icstats/upload.go
 new file mode 100644
-index 0000000..1720624
+index 0000000..7a250e1
 --- /dev/null
 +++ b/common/icstats/upload.go
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,67 @@
 +package icstats
 +
 +import (
@@ -35325,10 +35325,11 @@ index 0000000..1720624
 +)
 +
 +var (
-+	UploadCancelled, UploadCancelledWaiting, UploadCancelledAccepted        atomic.Int64
-+	UploadDuplicates, UploadClosedWaiting                                   atomic.Int64
-+	UploadPushes, UploadWaiting, UploadFull, UploadSlow, UploadTimeoutScale atomic.Int64
-+	UploadWaitNS, UploadMaxNS, UploadPeak, ReorderPeak, ReorderOverflow     atomic.Int64
++	CloseNormal, CloseExpired, CloseCancelled, CloseOverflow, BeforeGET, BoundLate, GapCount, GapRecovered, GapWidth, GapTime, BindTime, BindSum atomic.Int64
++	UploadCancelled, UploadCancelledWaiting, UploadCancelledAccepted                                                                             atomic.Int64
++	UploadDuplicates, UploadClosedWaiting                                                                                                        atomic.Int64
++	UploadPushes, UploadWaiting, UploadFull, UploadSlow, UploadTimeoutScale                                                                      atomic.Int64
++	UploadWaitNS, UploadMaxNS, UploadPeak, ReorderPeak, ReorderOverflow                                                                          atomic.Int64
 +)
 +
 +func RaisePeak(v *atomic.Int64, n int64) {
@@ -35354,6 +35355,18 @@ index 0000000..1720624
 +
 +func init() {
 +	metrics = append(metrics,
++		counter("infinity_xhttp_close_normal_total", "Закрытия очереди без ошибки сборки, отмены или истечения таймера.", &CloseNormal),
++		counter("infinity_xhttp_close_no_get_total", "Закрытия по таймеру ожидания GET.", &CloseExpired),
++		counter("infinity_xhttp_close_cancelled_total", "Закрытия при отмене до приёма пакета.", &CloseCancelled),
++		counter("infinity_xhttp_close_overflow_total", "Закрытия из-за переполнения буфера сборки.", &CloseOverflow),
++		counter("infinity_xhttp_upload_before_get_total", "Сессии с записью до привязки GET.", &BeforeGET),
++		counter("infinity_xhttp_get_after_upload_total", "Привязки GET после первой попытки записи.", &BoundLate),
++		counter("infinity_xhttp_gap_total", "Обнаруженные разрывы последовательности.", &GapCount),
++		counter("infinity_xhttp_gap_recovered_total", "Разрывы, закрытые ожидаемым пакетом.", &GapRecovered),
++		gauge("infinity_xhttp_gap_width_max", "Максимальная разница между ближайшим и ожидаемым номером.", &GapWidth),
++		metric{"infinity_xhttp_gap_seconds_max", "gauge", "Максимальное ожидание номера до восстановления или выхода из чтения.", func() float64 { return time.Duration(GapTime.Load()).Seconds() }},
++		metric{"infinity_xhttp_get_delay_seconds_max", "gauge", "Максимальная задержка GET после первой попытки записи.", func() float64 { return time.Duration(BindTime.Load()).Seconds() }},
++		metric{"infinity_xhttp_get_delay_seconds_total", "counter", "Суммарная задержка GET после первой попытки записи.", func() float64 { return time.Duration(BindSum.Load()).Seconds() }},
 +		counter("infinity_xhttp_cancelled_total", "Отмены до приёма нового пакета.", &UploadCancelled),
 +		counter("infinity_xhttp_cancelled_waiting_total", "Отмены при ожидании места.", &UploadCancelledWaiting),
 +		counter("infinity_xhttp_cancelled_accepted_total", "Отмена обнаружена сразу после приёма пакета.", &UploadCancelledAccepted),
@@ -35442,7 +35455,7 @@ index b52f5a7..666622f 100644
  				switch quicParams.Congestion {
  				case "reno":
 diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
-index 5ec3173..a00a236 100644
+index 5ec3173..77036db 100644
 --- a/transport/internet/splithttp/hub.go
 +++ b/transport/internet/splithttp/hub.go
 @@ -6,7 +6,6 @@ import (
@@ -35461,7 +35474,15 @@ index 5ec3173..a00a236 100644
  	"time"
  
  	"github.com/apernet/quic-go"
-@@ -47,11 +47,9 @@ type requestHandler struct {
+@@ -23,6 +23,7 @@ import (
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/icstats"
+ 	"github.com/xtls/xray-core/common/net"
+ 	http_proto "github.com/xtls/xray-core/common/protocol/http"
+ 	"github.com/xtls/xray-core/common/signal/done"
+@@ -47,11 +48,9 @@ type requestHandler struct {
  
  type httpSession struct {
  	uploadQueue *uploadQueue
@@ -35476,7 +35497,7 @@ index 5ec3173..a00a236 100644
  }
  
  func (h *requestHandler) upsertSession(sessionId string) *httpSession {
-@@ -71,26 +69,22 @@ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+@@ -71,26 +70,22 @@ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
  	}
  
  	s := &httpSession{
@@ -35496,26 +35517,27 @@ index 5ec3173..a00a236 100644
 -		select {
 -		case <-shouldReap.Wait():
 -			h.sessions.Delete(sessionId)
+-			s.uploadQueue.Close()
+-		case <-s.isFullyConnected.Wait():
 +	// Таймер и GET конкурируют за право завершить ожидание первой привязки.
 +	s.reap = time.AfterFunc(30*time.Second, func() {
 +		h.sessionMu.Lock()
 +		expired := s.isGETBound.CompareAndSwap(false, true)
 +		if expired {
 +			h.sessions.CompareAndDelete(sessionId, s)
-+		}
-+		h.sessionMu.Unlock()
-+		if expired {
- 			s.uploadQueue.Close()
--		case <-s.isFullyConnected.Wait():
  		}
 -	}()
 -
++		h.sessionMu.Unlock()
++		if expired {
++			s.uploadQueue.closeWith(&icstats.CloseExpired)
++		}
 +	})
 +	h.sessions.Store(sessionId, s)
  	return s
  }
  
-@@ -209,7 +203,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+@@ -209,7 +204,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
  				Reader:         request.Body,
  				ResponseWriter: writer,
  			}
@@ -35524,7 +35546,7 @@ index 5ec3173..a00a236 100644
  				Reader: httpSC,
  			})
  			if err != nil {
-@@ -333,11 +327,15 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+@@ -333,11 +328,15 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
  			return
  		}
  
@@ -35541,7 +35563,7 @@ index 5ec3173..a00a236 100644
  			errors.LogInfoInner(context.Background(), err, "failed to upload (PushPayload)")
  			writer.WriteHeader(http.StatusInternalServerError)
  			return
-@@ -351,10 +349,22 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+@@ -351,10 +350,23 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
  		writer.WriteHeader(http.StatusOK)
  	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
  		if sessionId != "" {
@@ -35554,6 +35576,7 @@ index 5ec3173..a00a236 100644
  			// session reaping, and handle it in defer
 -			currentSession.isFullyConnected.Close()
 -			defer h.sessions.Delete(sessionId)
++			currentSession.uploadQueue.bindGET()
 +			if currentSession.reap != nil {
 +				currentSession.reap.Stop()
 +			}
@@ -35566,7 +35589,7 @@ index 5ec3173..a00a236 100644
  		}
  
  		// magic header instructs nginx + apache to not buffer response body
-@@ -387,8 +397,11 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+@@ -387,8 +399,11 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
  			remoteAddr: remoteAddr,
  			localAddr:  localAddr,
  		}
@@ -35578,7 +35601,7 @@ index 5ec3173..a00a236 100644
  		}
  
  		h.ln.addConn(stat.Connection(&conn))
-@@ -397,6 +410,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+@@ -397,6 +412,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
  		select {
  		case <-request.Context().Done():
  		case <-httpSC.Wait():
@@ -35586,7 +35609,7 @@ index 5ec3173..a00a236 100644
  		}
  
  		conn.Close()
-@@ -408,6 +422,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+@@ -408,6 +424,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
  
  type httpServerConn struct {
  	sync.Mutex
@@ -35596,7 +35619,7 @@ index 5ec3173..a00a236 100644
  	*done.Instance
  	io.Reader // no need to Close request.Body
  	http.ResponseWriter
-@@ -416,6 +433,8 @@ type httpServerConn struct {
+@@ -416,6 +435,8 @@ type httpServerConn struct {
  func (c *httpServerConn) Write(b []byte) (int, error) {
  	c.Lock()
  	defer c.Unlock()
@@ -35605,7 +35628,7 @@ index 5ec3173..a00a236 100644
  	if c.Done() {
  		return 0, io.ErrClosedPipe
  	}
-@@ -427,9 +446,15 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
+@@ -427,9 +448,15 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
  }
  
  func (c *httpServerConn) Close() error {
@@ -35624,7 +35647,7 @@ index 5ec3173..a00a236 100644
  }
  
  type Listener struct {
-@@ -526,6 +551,10 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+@@ -526,6 +553,10 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
  			_ = pktConn.Close()
  		}()
  	} else {
@@ -35635,7 +35658,7 @@ index 5ec3173..a00a236 100644
  		var addr net.Addr
  		if port == net.Port(0) { // unix
  			addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
-@@ -556,12 +585,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+@@ -556,12 +587,9 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
  
  		handler.localAddr = l.listener.Addr()
  
@@ -35651,7 +35674,7 @@ index 5ec3173..a00a236 100644
  		}
  
  		// server can handle both plaintext HTTP/1.1 and h2c
-@@ -575,6 +601,11 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
+@@ -575,6 +603,11 @@ func ListenXH(ctx context.Context, address net.Address, port net.Port, streamSet
  			Protocols:         protocols,
  			HTTP2:             http2Config,
  		}
@@ -35915,7 +35938,7 @@ index 0000000..b2a7a7f
 +	}
 +}
 diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
-index 8f4a076..990e9a9 100644
+index 8f4a076..70e9fbb 100644
 --- a/transport/internet/splithttp/upload_queue.go
 +++ b/transport/internet/splithttp/upload_queue.go
 @@ -5,10 +5,14 @@ package splithttp
@@ -35933,16 +35956,18 @@ index 8f4a076..990e9a9 100644
  	"github.com/xtls/xray-core/common/signal/done"
  )
  
-@@ -25,10 +29,19 @@ type uploadQueue struct {
+@@ -25,10 +29,21 @@ type uploadQueue struct {
  	nextSeq       uint64
  	maxPackets    int
  	closed        *done.Instance
 +	// Единственный читатель держит остаток отдельно от ещё не прочитанных пакетов.
 +	partial []byte
 +	// Под одной блокировкой фиксируем приём пакета и его номер. Сеть и ожидание вне блокировки.
-+	mu       sync.Mutex
-+	accepted map[uint64]struct{}
-+	space    chan struct{}
++	mu          sync.Mutex
++	accepted    map[uint64]struct{}
++	space       chan struct{}
++	firstUpload time.Time
++	getBound    bool
  }
  
  func NewUploadQueue(maxPackets int) *uploadQueue {
@@ -35954,15 +35979,31 @@ index 8f4a076..990e9a9 100644
  		pushedPackets: make(chan Packet, maxPackets),
  		heap:          uploadHeap{},
  		nextSeq:       0,
-@@ -38,22 +51,90 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
+@@ -37,23 +52,118 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
+ 	}
  }
  
- func (h *uploadQueue) Push(p Packet) error {
+-func (h *uploadQueue) Push(p Packet) error {
 -	if h.reader.Load() != nil || (p.Reader != nil && !h.reader.CompareAndSwap(nil, p.Reader)) {
 -		return errors.New("h.reader already exists")
--	}
++func (h *uploadQueue) bindGET() {
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	if h.getBound || h.closed.Done() {
++		return
++	}
++	h.getBound = true
++	if !h.firstUpload.IsZero() {
++		ns := time.Since(h.firstUpload).Nanoseconds()
++		icstats.BoundLate.Add(1)
++		icstats.BindSum.Add(ns)
++		icstats.RaisePeak(&icstats.BindTime, ns)
+ 	}
 -	select {
 -	case h.pushedPackets <- p: // no panic
++}
++
++func (h *uploadQueue) Push(p Packet) error {
 +	return h.pushContext(context.Background(), p)
 +}
 +
@@ -35983,6 +36024,10 @@ index 8f4a076..990e9a9 100644
 -		return nil
 -	case <-h.closed.Wait():
 -		return errors.New("packet queue closed")
++		if !h.getBound && h.firstUpload.IsZero() {
++			h.firstUpload = time.Now()
++			icstats.BeforeGET.Add(1)
++		}
 +		if h.reader.Load() != nil || (p.Reader != nil && len(h.accepted) > 0) {
 +			h.mu.Unlock()
 +			return errors.New("h.reader already exists")
@@ -35996,6 +36041,7 @@ index 8f4a076..990e9a9 100644
 +		}
 +		if err := ctx.Err(); err != nil {
 +			// Непринятый номер оставил бы разрыв. Завершаем только эту сессию.
++			icstats.CloseCancelled.Add(1)
 +			h.closed.Close()
 +			h.mu.Unlock()
 +			icstats.UploadCancelled.Add(1)
@@ -36047,13 +36093,21 @@ index 8f4a076..990e9a9 100644
 +}
 +
  func (h *uploadQueue) Close() error {
+-	h.closed.Close()
++	return h.closeWith(&icstats.CloseNormal)
++}
++
++func (h *uploadQueue) closeWith(reason *atomic.Int64) error {
 +	h.mu.Lock()
- 	h.closed.Close()
++	if !h.closed.Done() {
++		reason.Add(1)
++		h.closed.Close()
++	}
 +	h.mu.Unlock()
  	if reader := h.reader.Load(); reader != nil {
  		return reader.Close()
  	}
-@@ -69,9 +150,19 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+@@ -69,9 +179,19 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
  		return 0, io.EOF
  	}
  
@@ -36073,13 +36127,22 @@ index 8f4a076..990e9a9 100644
  			if p.Reader != nil {
  				return p.Reader.Read(b)
  			}
-@@ -86,23 +177,23 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+@@ -81,28 +201,39 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 		}
+ 	}
+ 
++	var gap time.Time
+ 	for len(h.heap) > 0 {
+ 		packet := heap.Pop(&h.heap).(Packet)
  		n := 0
  
  		if packet.Seq == h.nextSeq {
 -			copy(b, packet.Payload)
 -			n = min(len(b), len(packet.Payload))
 -
++			if !gap.IsZero() {
++				icstats.GapRecovered.Add(1)
++			}
 +			n = copy(b, packet.Payload)
  			if n < len(packet.Payload) {
 -				// partial read
@@ -36100,14 +36163,21 @@ index 8f4a076..990e9a9 100644
  		// misordered packet
  		if packet.Seq > h.nextSeq {
 -			if len(h.heap) > h.maxPackets {
++			if gap.IsZero() {
++				gap = time.Now()
++				icstats.GapCount.Add(1)
++				width := min(packet.Seq-h.nextSeq, uint64(1<<63-1))
++				icstats.RaisePeak(&icstats.GapWidth, int64(width))
++				defer func() { icstats.RaisePeak(&icstats.GapTime, time.Since(gap).Nanoseconds()) }()
++			}
 +			icstats.RaisePeak(&icstats.ReorderPeak, int64(len(h.heap)+1))
 +			if len(h.heap) >= h.maxPackets {
 +				icstats.ReorderOverflow.Add(1)
-+				h.Close()
++				h.closeWith(&icstats.CloseOverflow)
  				// the "reassembly buffer" is too large, and we want to
  				// constrain memory usage somehow. let's tear down the
  				// connection, and hope the application retries.
-@@ -111,6 +202,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+@@ -111,6 +242,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
  			heap.Push(&h.heap, packet)
  			select {
  			case p := <-h.pushedPackets:
@@ -36115,7 +36185,7 @@ index 8f4a076..990e9a9 100644
  				heap.Push(&h.heap, p)
  			case <-h.closed.Wait():
  				return 0, io.EOF
-@@ -138,6 +230,7 @@ func (h *uploadHeap) Pop() any {
+@@ -138,6 +270,7 @@ func (h *uploadHeap) Pop() any {
  	old := *h
  	n := len(old)
  	x := old[n-1]
@@ -36356,5 +36426,127 @@ index 0000000..4ea5ea4
 +			t.Fatal("не удалена сессия")
 +		}
 +		h.upsertSession("unused").reap.Stop()
++	})
++}
+diff --git a/transport/internet/splithttp/config.go b/transport/internet/splithttp/config.go
+index e06281b..a4b8c28 100644
+--- a/transport/internet/splithttp/config.go
++++ b/transport/internet/splithttp/config.go
+@@ -161,6 +161,10 @@ func (c *Config) GetNormalizedScMinPostsIntervalMs() *RangeConfig {
+ 
+ func (c *Config) GetNormalizedScMaxBufferedPosts() int {
+ 	if c.ScMaxBufferedPosts == 0 {
++		// Небольшие фрагменты в заголовках чаще приходят вне очереди.
++		if c.GetNormalizedUplinkDataPlacement() == PlacementHeader {
++			return 64
++		}
+ 		return 30
+ 	}
+ 
+diff --git a/transport/internet/splithttp/upload_delay_test.go b/transport/internet/splithttp/upload_delay_test.go
+new file mode 100644
+index 0000000..53c26f0
+--- /dev/null
++++ b/transport/internet/splithttp/upload_delay_test.go
+@@ -0,0 +1,101 @@
++package splithttp
++
++import (
++	"bytes"
++	"github.com/xtls/xray-core/common/icstats"
++	"io"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func TestUploadDelayedFirst(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		c := &Config{UplinkDataPlacement: PlacementHeader}
++		q := NewUploadQueue(c.GetNormalizedScMaxBufferedPosts())
++		defer q.Close()
++		before := icstats.GapRecovered.Load()
++		b := make([]byte, 65)
++		done := make(chan error, 1)
++		go func() { _, e := io.ReadFull(q, b); done <- e }()
++		for i := 1; i <= 64; i++ {
++			if e := q.Push(Packet{Seq: uint64(i), Payload: []byte{byte(i)}}); e != nil {
++				t.Fatal(i, e)
++			}
++		}
++		synctest.Wait()
++		time.Sleep(2 * time.Second)
++		if e := q.Push(Packet{Payload: []byte{0}}); e != nil {
++			t.Fatal(e)
++		}
++		if e := <-done; e != nil {
++			t.Fatal(e)
++		}
++		if icstats.GapRecovered.Load() != before+1 || icstats.GapTime.Load() < int64(2*time.Second) {
++			t.Fatal("нет метрики восстановления")
++		}
++		want := make([]byte, 65)
++		for i := range want {
++			want[i] = byte(i)
++		}
++		if !bytes.Equal(b, want) {
++			t.Fatal("нарушен порядок")
++		}
++	})
++}
++
++func TestUploadLimitAndOverflow(t *testing.T) {
++	c := &Config{UplinkDataPlacement: PlacementHeader}
++	if c.GetNormalizedScMaxBufferedPosts() != 64 || (&Config{}).GetNormalizedScMaxBufferedPosts() != 30 {
++		t.Fatal("стандартный лимит")
++	}
++	c.ScMaxBufferedPosts = 7
++	if c.GetNormalizedScMaxBufferedPosts() != 7 {
++		t.Fatal("явный лимит")
++	}
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(64)
++		before := icstats.CloseOverflow.Load()
++		go func() {
++			for i := 1; i <= 65; i++ {
++				if err := q.Push(Packet{Seq: uint64(i)}); err != nil {
++					t.Error(err)
++					return
++				}
++			}
++		}()
++		if _, e := q.Read(make([]byte, 1)); e == nil {
++			t.Fatal("ожидалось переполнение")
++		}
++		q.Close()
++		if icstats.CloseOverflow.Load() != before+1 {
++			t.Fatal("причина закрытия")
++		}
++	})
++}
++
++func TestUploadTiming(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(1)
++		before, sum := icstats.BoundLate.Load(), icstats.BindSum.Load()
++		q.Push(Packet{})
++		time.Sleep(3 * time.Second)
++		q.bindGET()
++		q.bindGET()
++		q.Close()
++		if icstats.BoundLate.Load() != before+1 || icstats.BindSum.Load() != sum+int64(3*time.Second) {
++			t.Fatal("задержка GET")
++		}
++		expired := icstats.CloseExpired.Load()
++		h := requestHandler{ln: &Listener{config: &Config{}}, sessionMu: &sync.Mutex{}}
++		s := h.upsertSession("late")
++		s.uploadQueue.Push(Packet{})
++		time.Sleep(31 * time.Second)
++		synctest.Wait()
++		s.uploadQueue.Close()
++		if icstats.CloseExpired.Load() != expired+1 {
++			t.Fatal("таймер GET")
++		}
 +	})
 +}

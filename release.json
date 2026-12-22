@@ -13,7 +13,7 @@
   ],
   "patch": {
     "file": "infinity-xray.patch",
-    "sha256": "b0450882514367b41bd536c5827efb3bf311c600806e871b36d50145eb21f1fe"
+    "sha256": "e9857b624c584b407091b129f2bc65d2fc356d0dcb16f880fef50333d5b1acb1"
   },
   "components": [
     {
