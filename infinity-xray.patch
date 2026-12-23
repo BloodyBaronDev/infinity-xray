@@ -38027,3 +38027,2609 @@ index 0000000..40ee263
 +		w.good = 0
 +	}
 +}
+diff --git a/common/icstats/route.go b/common/icstats/route.go
+index e19b150..979c596 100644
+--- a/common/icstats/route.go
++++ b/common/icstats/route.go
+@@ -4,6 +4,7 @@ import "sync/atomic"
+ 
+ // Число рядов фиксировано. Ни ID сессии, ни адрес клиента в метрики не попадают.
+ type Route struct {
++	Encoded, Pulses, EncodeErrors                                atomic.Int64
+ 	Active, Bound, Late, Invalid, Duplicate                      atomic.Int64
+ 	Expired, Overflow, Cancelled, Normal                         atomic.Int64
+ 	Busy, Closed, Conflict, Gap, Recovered                       atomic.Int64
+@@ -21,6 +22,9 @@ func init() {
+ 			name, desc string
+ 			v          *atomic.Int64
+ 		}{
++			{"gzip_streams", "Ответы с потоковым gzip", &r.Encoded},
++			{"gzip_pulses", "Пустые блоки gzip", &r.Pulses},
++			{"gzip_errors", "Ошибки записи gzip", &r.EncodeErrors},
+ 			{"bound", "Привязки GET", &r.Bound},
+ 			{"late", "Повторное обращение к завершённой сессии", &r.Late},
+ 			{"invalid", "Неверные запросы до создания сессии", &r.Invalid},
+diff --git a/proxy/vless/encoding/idle_response_test.go b/proxy/vless/encoding/idle_response_test.go
+new file mode 100644
+index 0000000..08e0154
+--- /dev/null
++++ b/proxy/vless/encoding/idle_response_test.go
+@@ -0,0 +1,940 @@
++package encoding_test
++
++import (
++	"bytes"
++	"context"
++	stderrors "errors"
++	"io"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	xerrors "github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/mux"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/proxy/vless/encoding"
++)
++
++const cdnBodyIdleLimit = 10 * time.Second
++
++var errCDNIdleTimeout = stderrors.New("соединение закрыто CDN из-за тишины тела ответа")
++
++// cdnIdlePipe моделирует потоковый канал ответа поверх XHTTP с обрывом CDN,
++// если в тело ответа не поступает ни одного байта в течение idleLimit.
++// Виртуальные часы делают проверки быстрыми и детерминированными.
++type cdnIdlePipe struct {
++	pr *io.PipeReader
++	pw *io.PipeWriter
++
++	mu        sync.Mutex
++	idleLimit time.Duration
++	now       time.Duration
++	lastByte  time.Duration
++	timedOut  bool
++	writes    [][]byte
++}
++
++func newCDNIdlePipe(idleLimit time.Duration) *cdnIdlePipe {
++	pr, pw := io.Pipe()
++	return &cdnIdlePipe{
++		pr:        pr,
++		pw:        pw,
++		idleLimit: idleLimit,
++	}
++}
++
++func (c *cdnIdlePipe) Read(p []byte) (int, error) {
++	return c.pr.Read(p)
++}
++
++func (c *cdnIdlePipe) Write(p []byte) (int, error) {
++	c.mu.Lock()
++	if c.timedOut {
++		c.mu.Unlock()
++		return 0, errCDNIdleTimeout
++	}
++	// Пустая запись не отправляет байты в HTTP-тело и не сбрасывает таймер тишины CDN.
++	if len(p) == 0 {
++		c.mu.Unlock()
++		return 0, nil
++	}
++	cp := make([]byte, len(p))
++	copy(cp, p)
++	c.writes = append(c.writes, cp)
++	c.lastByte = c.now
++	c.mu.Unlock()
++
++	return c.pw.Write(p)
++}
++
++// Advance сдвигает виртуальное время и закрывает поток при достижении лимита тишины.
++func (c *cdnIdlePipe) Advance(d time.Duration) bool {
++	c.mu.Lock()
++	c.now += d
++	if !c.timedOut && c.now-c.lastByte >= c.idleLimit {
++		c.timedOut = true
++		c.mu.Unlock()
++		_ = c.pw.CloseWithError(errCDNIdleTimeout)
++		return true
++	}
++	timedOut := c.timedOut
++	c.mu.Unlock()
++	return timedOut
++}
++
++func (c *cdnIdlePipe) TimedOut() bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.timedOut
++}
++
++func (c *cdnIdlePipe) WriteCount() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return len(c.writes)
++}
++
++func (c *cdnIdlePipe) WireBytes() []byte {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	var out []byte
++	for _, w := range c.writes {
++		out = append(out, w...)
++	}
++	return out
++}
++
++func (c *cdnIdlePipe) CloseWrite() error {
++	return c.pw.Close()
++}
++
++func (c *cdnIdlePipe) Close() error {
++	_ = c.pw.Close()
++	return c.pr.Close()
++}
++
++// streamRecorder собирает весь поток байтов, декодированный клиентом.
++type streamRecorder struct {
++	mu   sync.Mutex
++	data []byte
++}
++
++func (r *streamRecorder) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	defer buf.ReleaseMulti(mb)
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for _, b := range mb {
++		r.data = append(r.data, b.Bytes()...)
++	}
++	return nil
++}
++
++func (r *streamRecorder) Bytes() []byte {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	out := make([]byte, len(r.data))
++	copy(out, r.data)
++	return out
++}
++
++// packetRecorder сохраняет границы и содержимое каждого декодированного UDP-пакета.
++type packetRecorder struct {
++	mu      sync.Mutex
++	packets [][]byte
++}
++
++func (r *packetRecorder) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	defer buf.ReleaseMulti(mb)
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for _, b := range mb {
++		cp := make([]byte, b.Len())
++		copy(cp, b.Bytes())
++		r.packets = append(r.packets, cp)
++	}
++	return nil
++}
++
++func (r *packetRecorder) Packets() [][]byte {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	out := make([][]byte, len(r.packets))
++	copy(out, r.packets)
++	return out
++}
++
++func newTestRequest(cmd protocol.RequestCommand) *protocol.RequestHeader {
++	return &protocol.RequestHeader{
++		Version: encoding.Version,
++		Command: cmd,
++	}
++}
++
++func writeChunk(w buf.Writer, data []byte) error {
++	b := buf.New()
++	if _, err := b.Write(data); err != nil {
++		b.Release()
++		return err
++	}
++	return w.WriteMultiBuffer(buf.MultiBuffer{b})
++}
++
++func muxKeepAliveFrame(t *testing.T) []byte {
++	t.Helper()
++	b := buf.New()
++	defer b.Release()
++	if err := (mux.FrameMetadata{SessionStatus: mux.SessionStatusKeepAlive}).WriteTo(b); err != nil {
++		t.Fatalf("не удалось сформировать keepalive-кадр мультиплексора: %v", err)
++	}
++	out := make([]byte, b.Len())
++	copy(out, b.Bytes())
++	return out
++}
++
++// TestEarlyResponseHeaderSeparateFromPayload проверяет разницу между буферизованной
++// отправкой заголовка (как с SetFlushNext) и ранней отправкой заголовка ответа VLESS
++// отдельно от первого фрагмента payload.
++func TestEarlyResponseHeaderSeparateFromPayload(t *testing.T) {
++	t.Run("SetFlushNextЗадерживаетЗаголовокДоПервогоPayload", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		reqAddons := &encoding.Addons{}
++
++		// Повторяем схему inbound: буферизуем заголовок и откладываем flush до следующей записи.
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка кодирования заголовка ответа: %v", err)
++		}
++		_ = encoding.EncodeBodyAddons(bw, req, reqAddons, nil, false, context.Background(), nil, nil)
++		bw.SetFlushNext()
++
++		if got := pipe.WriteCount(); got != 0 {
++			t.Fatalf("ожидалось 0 записей в канал до прихода payload, получено %d", got)
++		}
++
++		headerDone := make(chan error, 1)
++		go func() {
++			_, err := encoding.DecodeResponseHeader(pipe, req)
++			headerDone <- err
++		}()
++
++		select {
++		case err := <-headerDone:
++			t.Fatalf("клиент не должен был получить заголовок до первого payload, err=%v", err)
++		case <-time.After(20 * time.Millisecond):
++		}
++
++		// Если до первого байта от целевого узла проходит 10с, CDN обрывает поток.
++		if !pipe.Advance(cdnBodyIdleLimit) {
++			t.Fatal("ожидался обрыв CDN после 10с тишины при буферизованном заголовке")
++		}
++		err := <-headerDone
++		if err == nil || xerrors.Cause(err) != errCDNIdleTimeout {
++			t.Fatalf("ожидалась ошибка обрыва CDN, получено: %v", err)
++		}
++	})
++
++	t.Run("РанняяОтправкаЗаголовкаОтдельноОтPayload", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		reqAddons := &encoding.Addons{}
++		recorder := &streamRecorder{}
++
++		headerDone := make(chan error, 1)
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			headerDone <- err
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		// Немедленно сбрасываем буфер заголовка до появления payload.
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка кодирования заголовка ответа: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка немедленной отправки заголовка: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, reqAddons, nil, false, context.Background(), nil, nil)
++
++		if err := <-headerDone; err != nil {
++			t.Fatalf("клиент не смог декодировать ранний заголовок: %v", err)
++		}
++		if wantHeader := []byte{encoding.Version, 0x00}; !bytes.Equal(pipe.WireBytes(), wantHeader) {
++			t.Fatalf("неожиданные байты раннего заголовка: получено %x, ожидалось %x", pipe.WireBytes(), wantHeader)
++		}
++
++		// Пауза меньше лимита CDN до первого фрагмента payload.
++		if pipe.Advance(6 * time.Second) {
++			t.Fatal("канал не должен обрываться после 6с тишины")
++		}
++
++		wantPayload := []byte("поздний-ответ-после-раннего-заголовка")
++		if err := writeChunk(bodyWriter, wantPayload); err != nil {
++			t.Fatalf("ошибка отправки payload: %v", err)
++		}
++		if err := pipe.CloseWrite(); err != nil {
++			t.Fatalf("ошибка закрытия записи: %v", err)
++		}
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка чтения тела ответа клиентом: %v", err)
++		}
++		if !bytes.Equal(recorder.Bytes(), wantPayload) {
++			t.Fatalf("payload искажен: получено %q, ожидалось %q", recorder.Bytes(), wantPayload)
++		}
++	})
++
++	t.Run("ФрагментированныйЗаголовокПередPayload", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		recorder := &streamRecorder{}
++
++		headerDone := make(chan error, 1)
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			headerDone <- err
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		// Отправляем 2 байта заголовка VLESS двумя раздельными записями с паузой.
++		if _, err := pipe.Write([]byte{encoding.Version}); err != nil {
++			t.Fatalf("ошибка записи первого байта заголовка: %v", err)
++		}
++		select {
++		case err := <-headerDone:
++			t.Fatalf("заголовок не может завершиться по одному байту, err=%v", err)
++		case <-time.After(20 * time.Millisecond):
++		}
++
++		if pipe.Advance(4 * time.Second) {
++			t.Fatal("канал не должен обрываться после 4с между байтами заголовка")
++		}
++		if _, err := pipe.Write([]byte{0x00}); err != nil {
++			t.Fatalf("ошибка записи второго байта заголовка: %v", err)
++		}
++		if err := <-headerDone; err != nil {
++			t.Fatalf("клиент не декодировал фрагментированный заголовок: %v", err)
++		}
++
++		if pipe.Advance(4 * time.Second) {
++			t.Fatal("канал не должен обрываться после 4с перед payload")
++		}
++
++		bodyWriter := encoding.EncodeBodyAddons(buf.NewWriter(pipe), req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++		want := []byte("данные-после-разделенного-заголовка")
++		if err := writeChunk(bodyWriter, want); err != nil {
++			t.Fatalf("ошибка записи payload: %v", err)
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка чтения payload: %v", err)
++		}
++		if !bytes.Equal(recorder.Bytes(), want) {
++			t.Fatalf("payload искажен: получено %q, ожидалось %q", recorder.Bytes(), want)
++		}
++	})
++}
++
++// TestPayloadAccuracyTCPAndUDP проверяет побайтовую точность payload (включая бинарные
++// данные и нулевые байты) для TCP и сохранение границ датаграмм для UDP после ранней
++// отправки заголовка ответа.
++func TestPayloadAccuracyTCPAndUDP(t *testing.T) {
++	t.Run("TCPПобайтоваяТочность", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		reqAddons := &encoding.Addons{}
++		recorder := &streamRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка кодирования заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера заголовка: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, reqAddons, nil, false, context.Background(), nil, nil)
++
++		chunks := [][]byte{
++			{0x00},
++			{0x00, 0x00, 0xff, 0xfe, 0x01},
++			muxKeepAliveFrame(t), // Произвольные бинарные байты внутри полезной нагрузки не должны теряться.
++			bytes.Repeat([]byte{0x5a, 0xa5, 0x00}, 1024),
++			[]byte("финальный-фрагмент"),
++		}
++		var want []byte
++		for i, ch := range chunks {
++			if pipe.Advance(3 * time.Second) {
++				t.Fatalf("неожиданный обрыв CDN перед фрагментом %d", i)
++			}
++			if err := writeChunk(bodyWriter, ch); err != nil {
++				t.Fatalf("ошибка отправки фрагмента %d: %v", i, err)
++			}
++			want = append(want, ch...)
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка декодирования TCP-потока: %v", err)
++		}
++		if got := recorder.Bytes(); !bytes.Equal(got, want) {
++			t.Fatalf("несовпадение TCP payload: длина получена %d, ожидалась %d", len(got), len(want))
++		}
++	})
++
++	t.Run("UDPТочностьДатаграмм", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandUDP)
++		reqAddons := &encoding.Addons{}
++		recorder := &packetRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка кодирования заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера заголовка: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, reqAddons, nil, false, context.Background(), nil, nil)
++
++		wantPackets := [][]byte{
++			{0x00},
++			[]byte("ответ-1"),
++			{0x00, 0x00, 0x01, 0x02},
++			bytes.Repeat([]byte{0xab}, 512),
++		}
++		for i, pkt := range wantPackets {
++			if pipe.Advance(4 * time.Second) {
++				t.Fatalf("неожиданный обрыв CDN перед пакетом %d", i)
++			}
++			if err := writeChunk(bodyWriter, pkt); err != nil {
++				t.Fatalf("ошибка записи UDP-пакета %d: %v", i, err)
++			}
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка декодирования UDP-потока: %v", err)
++		}
++
++		gotPackets := recorder.Packets()
++		if len(gotPackets) != len(wantPackets) {
++			t.Fatalf("несовпадение числа UDP-пакетов: получено %d, ожидалось %d", len(gotPackets), len(wantPackets))
++		}
++		for i := range wantPackets {
++			if !bytes.Equal(gotPackets[i], wantPackets[i]) {
++				t.Fatalf("пакет %d искажен: получено %x, ожидалось %x", i, gotPackets[i], wantPackets[i])
++			}
++		}
++	})
++}
++
++// TestArbitraryInsertionsCorruptPayload доказывает, что в VLESS без mux произвольные
++// вставки байтов для продления жизни соединения искажают полезную нагрузку:
++// в TCP любой вставленный байт попадает в приложение, а в UDP ненулевые или
++// невыровненные вставки добавляют ложные пакеты либо ломают фрейминг.
++func TestArbitraryInsertionsCorruptPayload(t *testing.T) {
++	t.Run("TCPЛюбыеВставкиИскажаютПоток", func(t *testing.T) {
++		cases := []struct {
++			name     string
++			injected []byte
++		}{
++			{name: "один_нулевой_байт", injected: []byte{0x00}},
++			{name: "два_нулевых_байта", injected: []byte{0x00, 0x00}},
++			{name: "keepalive_кадр_мультиплексора", injected: muxKeepAliveFrame(t)},
++			{name: "перевод_строки_CRLF", injected: []byte("\r\n")},
++		}
++
++		for _, tc := range cases {
++			t.Run(tc.name, func(t *testing.T) {
++				pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++				defer pipe.Close()
++
++				req := newTestRequest(protocol.RequestCommandTCP)
++				recorder := &streamRecorder{}
++
++				clientDone := make(chan error, 1)
++				go func() {
++					respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++					if err != nil {
++						clientDone <- err
++						return
++					}
++					bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++					clientDone <- buf.Copy(bodyReader, recorder)
++				}()
++
++				bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++				if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++					t.Fatalf("ошибка кодирования заголовка: %v", err)
++				}
++				if err := bw.SetBuffered(false); err != nil {
++					t.Fatalf("ошибка сброса заголовка: %v", err)
++				}
++				bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++				part1 := []byte("часть-1:")
++				part2 := []byte(":часть-2")
++				if err := writeChunk(bodyWriter, part1); err != nil {
++					t.Fatalf("ошибка записи part1: %v", err)
++				}
++
++				// Имитируем тишину 6с + 6с = 12с (>10с) со вставкой посередине.
++				if pipe.Advance(6 * time.Second) {
++					t.Fatal("канал не должен обрываться на 6с")
++				}
++				if _, err := bw.Write(tc.injected); err != nil {
++					t.Fatalf("ошибка вставки байтов: %v", err)
++				}
++				if pipe.Advance(6 * time.Second) {
++					t.Fatal("вставка должна была сбросить таймер CDN")
++				}
++				if err := writeChunk(bodyWriter, part2); err != nil {
++					t.Fatalf("ошибка записи part2: %v", err)
++				}
++				_ = pipe.CloseWrite()
++
++				if err := <-clientDone; err != nil {
++					t.Fatalf("неожиданная ошибка чтения клиентом: %v", err)
++				}
++				if pipe.TimedOut() {
++					t.Fatal("канал не должен был закрыться по таймауту CDN")
++				}
++
++				got := recorder.Bytes()
++				wantClean := append(append([]byte(nil), part1...), part2...)
++				wantCorrupted := append(append(append([]byte(nil), part1...), tc.injected...), part2...)
++
++				if bytes.Equal(got, wantClean) {
++					t.Fatal("ожидалось искажение TCP payload, но данные совпали с исходными")
++				}
++				if !bytes.Equal(got, wantCorrupted) {
++					t.Fatalf("клиент должен был принять вставленные байты как payload: получено %x, ожидалось %x", got, wantCorrupted)
++				}
++			})
++		}
++	})
++
++	t.Run("TCPПовторныйEncodeResponseHeaderИскажаетPayload", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		recorder := &streamRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка первичного заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++		if err := writeChunk(bodyWriter, []byte("A")); err != nil {
++			t.Fatalf("ошибка записи A: %v", err)
++		}
++		// Повторная отправка заголовка VLESS в уже открытом потоке попадает в тело ответа.
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка повторного заголовка: %v", err)
++		}
++		if err := writeChunk(bodyWriter, []byte("B")); err != nil {
++			t.Fatalf("ошибка записи B: %v", err)
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка чтения: %v", err)
++		}
++		wantCorrupted := []byte{'A', encoding.Version, 0x00, 'B'}
++		if got := recorder.Bytes(); !bytes.Equal(got, wantCorrupted) {
++			t.Fatalf("ожидалось попадание повторного заголовка в payload (%x), получено %x", wantCorrupted, got)
++		}
++	})
++
++	t.Run("UDPНенулеваяВставкаСоздаетЛожнуюДатаграмму", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandUDP)
++		recorder := &packetRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++		if err := writeChunk(bodyWriter, []byte("ok")); err != nil {
++			t.Fatalf("ошибка записи UDP-пакета: %v", err)
++		}
++		// Вставка 1-байтного UDP-кадра [0x00, 0x01, 0x00] воспринимается клиентом как реальный пакет.
++		if _, err := bw.Write([]byte{0x00, 0x01, 0x00}); err != nil {
++			t.Fatalf("ошибка вставки ложного пакета: %v", err)
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка чтения UDP: %v", err)
++		}
++		pkts := recorder.Packets()
++		if len(pkts) != 2 || !bytes.Equal(pkts[0], []byte("ok")) || !bytes.Equal(pkts[1], []byte{0x00}) {
++			t.Fatalf("ожидалась лишняя датаграмма [00] после 'ok', получено: %q", pkts)
++		}
++	})
++
++	t.Run("UDPНевыровненнаяВставкаЛомаетФрейминг", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandUDP)
++		recorder := &packetRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++		// Один лишний байт сдвигает 2-байтный префикс длины следующего UDP-пакета.
++		if _, err := bw.Write([]byte{0x00}); err != nil {
++			t.Fatalf("ошибка вставки одного байта: %v", err)
++		}
++		if err := writeChunk(bodyWriter, []byte("ping")); err != nil {
++			t.Fatalf("ошибка записи UDP-пакета: %v", err)
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err == nil {
++			t.Fatal("ожидалась ошибка рассинхронизации длины UDP-пакета, но чтение завершилось без ошибки")
++		}
++		if len(recorder.Packets()) != 0 {
++			t.Fatalf("при сломанном фрейминге не ожидались валидные пакеты, получено %d", len(recorder.Packets()))
++		}
++	})
++}
++
++// TestPeriodicKeepAliveOptions проверяет допустимые и недопустимые варианты
++// периодического серверного keepalive в VLESS без mux на существующем API.
++func TestPeriodicKeepAliveOptions(t *testing.T) {
++	t.Run("TCPРаннийЗаголовокРаботаетОднократноИНеСпасаетОтДальнейшейТишины", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		recorder := &streamRecorder{}
++
++		headerDone := make(chan error, 1)
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			headerDone <- err
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++		if err := <-headerDone; err != nil {
++			t.Fatalf("ошибка декодирования раннего заголовка: %v", err)
++		}
++
++		// Через 6с поток еще жив, но на 10с тишины после заголовка CDN обрывает соединение.
++		if pipe.Advance(6 * time.Second) {
++			t.Fatal("канал не должен был закрыться на 6с")
++		}
++		if !pipe.Advance(4 * time.Second) {
++			t.Fatal("ожидался обрыв CDN ровно после 10с тишины после заголовка")
++		}
++
++		if err := writeChunk(bodyWriter, []byte("поздние-данные")); err == nil || xerrors.Cause(err) != errCDNIdleTimeout {
++			t.Fatalf("ожидалась ошибка записи после обрыва CDN, получено: %v", err)
++		}
++		if err := <-clientDone; err == nil || xerrors.Cause(err) != errCDNIdleTimeout {
++			t.Fatalf("ожидалась ошибка чтения после обрыва CDN, получено: %v", err)
++		}
++	})
++
++	t.Run("TCPПустыеЗаписиНеГенерируютБайтыИНеСбрасываютТаймерCDN", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandTCP)
++		recorder := &streamRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса буфера: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++		if err := writeChunk(bodyWriter, []byte("start")); err != nil {
++			t.Fatalf("ошибка записи start: %v", err)
++		}
++		wireBeforeIdle := len(pipe.WireBytes())
++
++		// Пробуем все варианты пустых записей во время тишины.
++		if pipe.Advance(4 * time.Second) {
++			t.Fatal("канал не должен закрыться на 4с")
++		}
++		if err := bodyWriter.WriteMultiBuffer(buf.MultiBuffer{}); err != nil {
++			t.Fatalf("пустой MultiBuffer не должен возвращать ошибку: %v", err)
++		}
++		if err := bodyWriter.WriteMultiBuffer(buf.MultiBuffer{buf.New()}); err != nil {
++			t.Fatalf("MultiBuffer с пустым буфером не должен возвращать ошибку: %v", err)
++		}
++		if _, err := bw.Write(nil); err != nil {
++			t.Fatalf("пустая запись nil не должна возвращать ошибку: %v", err)
++		}
++		if _, err := bw.Write([]byte{}); err != nil {
++			t.Fatalf("пустая запись []byte{} не должна возвращать ошибку: %v", err)
++		}
++
++		if got := len(pipe.WireBytes()); got != wireBeforeIdle {
++			t.Fatalf("пустые записи не должны порождать байты на линии: было %d, стало %d", wireBeforeIdle, got)
++		}
++
++		// Через суммарные 10с тишины CDN все равно закрывает канал.
++		if !pipe.Advance(6 * time.Second) {
++			t.Fatal("ожидался обрыв CDN после 10с тишины несмотря на пустые записи")
++		}
++		if err := <-clientDone; err == nil || xerrors.Cause(err) != errCDNIdleTimeout {
++			t.Fatalf("ожидалась ошибка обрыва CDN, получено: %v", err)
++		}
++	})
++
++	t.Run("СтандартныйEncodeHeaderAddonsВсегдаПишетНулевуюДлину", func(t *testing.T) {
++		// Без специального flow заголовок addons имеет фиксированный размер 1 байт (0x00)
++		// и читается клиентом ровно один раз до начала тела ответа.
++		b := buf.New()
++		defer b.Release()
++		if err := encoding.EncodeHeaderAddons(b, &encoding.Addons{Flow: ""}); err != nil {
++			t.Fatalf("ошибка кодирования пустых addons: %v", err)
++		}
++		if !bytes.Equal(b.Bytes(), []byte{0x00}) {
++			t.Fatalf("ожидался ровно один байт 0x00, получено %x", b.Bytes())
++		}
++	})
++
++	t.Run("UDPШтатныеWriterНеОтправляютНулевойКадрНоReaderЕгоПропускает", func(t *testing.T) {
++		var raw bytes.Buffer
++		mlw := encoding.NewMultiLengthPacketWriter(buf.NewWriter(&raw))
++		if err := mlw.WriteMultiBuffer(buf.MultiBuffer{buf.New()}); err != nil {
++			t.Fatalf("MultiLengthPacketWriter вернул ошибку на пустом буфере: %v", err)
++		}
++		lw := encoding.NewLengthPacketWriter(&raw)
++		if err := lw.WriteMultiBuffer(buf.MultiBuffer{buf.New()}); err != nil {
++			t.Fatalf("LengthPacketWriter вернул ошибку на пустом буфере: %v", err)
++		}
++		if raw.Len() != 0 {
++			t.Fatalf("штатные UDP-писатели не должны записывать кадр для пустого буфера, записано %d байт", raw.Len())
++		}
++
++		// Прямой кадр нулевой длины [0x00, 0x00] перед обычным UDP-пакетом:
++		// LengthPacketReader возвращает пустой MultiBuffer без ошибки, а следующий пакет читается точно.
++		wire := bytes.NewReader([]byte{0x00, 0x00, 0x00, 0x03, 'u', 'd', 'p'})
++		r := encoding.NewLengthPacketReader(wire)
++
++		mbZero, err := r.ReadMultiBuffer()
++		if err != nil {
++			t.Fatalf("нулевой UDP-кадр вызвал ошибку декодирования: %v", err)
++		}
++		if !mbZero.IsEmpty() {
++			buf.ReleaseMulti(mbZero)
++			t.Fatalf("для кадра [00 00] ожидался пустой MultiBuffer, получено %d байт", mbZero.Len())
++		}
++
++		mbPayload, err := r.ReadMultiBuffer()
++		if err != nil {
++			t.Fatalf("ошибка чтения следующего UDP-пакета после [00 00]: %v", err)
++		}
++		defer buf.ReleaseMulti(mbPayload)
++		if len(mbPayload) != 1 || !bytes.Equal(mbPayload[0].Bytes(), []byte("udp")) {
++			t.Fatalf("следующий пакет искажен: получено %q, ожидалось %q", mbPayload[0].Bytes(), "udp")
++		}
++	})
++
++	t.Run("UDPПериодическийНулевойКадрПоддерживаетКаналБезИскаженияPayload", func(t *testing.T) {
++		pipe := newCDNIdlePipe(cdnBodyIdleLimit)
++		defer pipe.Close()
++
++		req := newTestRequest(protocol.RequestCommandUDP)
++		recorder := &packetRecorder{}
++
++		clientDone := make(chan error, 1)
++		go func() {
++			respAddons, err := encoding.DecodeResponseHeader(pipe, req)
++			if err != nil {
++				clientDone <- err
++				return
++			}
++			bodyReader := encoding.DecodeBodyAddons(pipe, req, respAddons)
++			clientDone <- buf.Copy(bodyReader, recorder)
++		}()
++
++		bw := buf.NewBufferedWriter(buf.NewWriter(pipe))
++		if err := encoding.EncodeResponseHeader(bw, req, &encoding.Addons{}); err != nil {
++			t.Fatalf("ошибка заголовка: %v", err)
++		}
++		if err := bw.SetBuffered(false); err != nil {
++			t.Fatalf("ошибка сброса заголовка: %v", err)
++		}
++		bodyWriter := encoding.EncodeBodyAddons(bw, req, &encoding.Addons{}, nil, false, context.Background(), nil, nil)
++
++		if err := writeChunk(bodyWriter, []byte("до-тишины")); err != nil {
++			t.Fatalf("ошибка отправки первого пакета: %v", err)
++		}
++
++		// Имитируем 25 секунд тишины приложения (5 интервалов по 5с < 10с),
++		// отправляя выровненный 2-байтный кадр нулевой длины [0x00, 0x00].
++		for i := 0; i < 5; i++ {
++			if pipe.Advance(5 * time.Second) {
++				t.Fatalf("канал оборвался на тике keepalive #%d", i+1)
++			}
++			before := len(pipe.WireBytes())
++			if _, err := bw.Write([]byte{0x00, 0x00}); err != nil {
++				t.Fatalf("ошибка отправки нулевого UDP-кадра #%d: %v", i+1, err)
++			}
++			if got := len(pipe.WireBytes()) - before; got != 2 {
++				t.Fatalf("ожидалась отправка ровно 2 байт на тике #%d, отправлено %d", i+1, got)
++			}
++		}
++
++		// Еще 5с тишины после последнего keepalive (итого 30с без прикладных данных).
++		if pipe.Advance(5 * time.Second) {
++			t.Fatal("канал не должен был закрыться через 5с после последнего keepalive")
++		}
++		if err := writeChunk(bodyWriter, []byte("после-тишины")); err != nil {
++			t.Fatalf("ошибка отправки второго пакета: %v", err)
++		}
++		_ = pipe.CloseWrite()
++
++		if err := <-clientDone; err != nil {
++			t.Fatalf("ошибка декодирования UDP-потока с периодическим keepalive: %v", err)
++		}
++		if pipe.TimedOut() {
++			t.Fatal("соединение не должно было закрыться по таймауту CDN")
++		}
++
++		got := recorder.Packets()
++		want := [][]byte{[]byte("до-тишины"), []byte("после-тишины")}
++		if len(got) != len(want) {
++			t.Fatalf("ожидалось ровно %d датаграмм без пустых пакетов, получено %d: %q", len(want), len(got), got)
++		}
++		for i := range want {
++			if !bytes.Equal(got[i], want[i]) {
++				t.Fatalf("пакет %d искажен: получено %q, ожидалось %q", i, got[i], want[i])
++			}
++		}
++	})
++}
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+index e9d2391..add089e 100644
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -427,10 +427,19 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			writer.Header().Set("Content-Type", "text/event-stream")
+ 		}
+ 
++		var idle *idleGzip
++		if sessionId != "" && useIdleGzip(request, route) {
++			writer.Header().Set("Content-Encoding", "gzip")
++			writer.Header().Add("Vary", "Accept-Encoding")
++			writer.Header().Set("Cache-Control", "no-store, no-transform")
++			idle = &idleGzip{last: time.Now()}
++			route.Encoded.Add(1)
++		}
+ 		writer.WriteHeader(http.StatusOK)
+ 		writer.(http.Flusher).Flush()
+ 
+ 		httpSC := &httpServerConn{
++			idle:           idle,
+ 			Instance:       done.New(),
+ 			Reader:         request.Body,
+ 			ResponseWriter: writer, route: route,
+@@ -452,6 +461,9 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 		}
+ 
++		if idle != nil {
++			go httpSC.pulse(4 * time.Second)
++		}
+ 		h.ln.addConn(stat.Connection(&conn))
+ 
+ 		// "A ResponseWriter may not be used after [Handler.ServeHTTP] has returned."
+@@ -469,6 +481,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ }
+ 
+ type httpServerConn struct {
++	idle *idleGzip
+ 	sync.Mutex
+ 	route     *icstats.Route
+ 	writing   atomic.Bool
+@@ -482,16 +495,38 @@ type httpServerConn struct {
+ func (c *httpServerConn) Write(b []byte) (int, error) {
+ 	c.Lock()
+ 	defer c.Unlock()
++	return c.writeLocked(b)
++}
++
++func (c *httpServerConn) writeLocked(b []byte) (int, error) {
+ 	c.writing.Store(true)
+ 	defer c.writing.Store(false)
+ 	if c.Done() {
+ 		return 0, io.ErrClosedPipe
+ 	}
+-	n, err := c.ResponseWriter.Write(b)
++	var n int
++	var err error
++	if c.idle != nil {
++		if c.idle.failed {
++			return 0, io.ErrClosedPipe
++		}
++		n, err = c.idle.write(c.ResponseWriter, b)
++		if err == nil {
++			err = http.NewResponseController(c.ResponseWriter).Flush()
++		}
++		if err != nil {
++			c.idle.failed = true
++			c.route.EncodeErrors.Add(1)
++		} else {
++			c.idle.last = time.Now()
++		}
++	} else {
++		n, err = c.ResponseWriter.Write(b)
++	}
+ 	if c.route != nil {
+ 		c.route.Download.Add(int64(n))
+ 	}
+-	if err == nil {
++	if err == nil && c.idle == nil {
+ 		c.ResponseWriter.(http.Flusher).Flush()
+ 	}
+ 	return n, err
+@@ -501,9 +536,27 @@ func (c *httpServerConn) Close() error {
+ 	c.closeOnce.Do(func() {
+ 		c.closeErr = c.Instance.Close()
+ 		if c.writing.Load() {
+-			_ = http.NewResponseController(c.ResponseWriter).SetWriteDeadline(time.Now())
++			deadline := time.Now()
++			if c.idle != nil {
++				// Дать текущему блоку завершиться до отправки контрольной суммы.
++				deadline = deadline.Add(time.Second)
++			}
++			_ = http.NewResponseController(c.ResponseWriter).SetWriteDeadline(deadline)
+ 		}
+ 		c.Lock()
++		if c.idle != nil && !c.idle.failed {
++			ctl := http.NewResponseController(c.ResponseWriter)
++			_ = ctl.SetWriteDeadline(time.Now().Add(time.Second))
++			err := c.idle.finish(c.ResponseWriter)
++			if err == nil {
++				err = ctl.Flush()
++			}
++			_ = ctl.SetWriteDeadline(time.Time{})
++			if err != nil {
++				c.route.EncodeErrors.Add(1)
++				c.closeErr = err
++			}
++		}
+ 		c.Unlock()
+ 	})
+ 	return c.closeErr
+diff --git a/transport/internet/splithttp/idle_gzip.go b/transport/internet/splithttp/idle_gzip.go
+new file mode 100644
+index 0000000..b38b5b5
+--- /dev/null
++++ b/transport/internet/splithttp/idle_gzip.go
+@@ -0,0 +1,112 @@
++package splithttp
++
++import (
++	"encoding/binary"
++	"hash/crc32"
++	"io"
++	"net/http"
++	"os"
++	"time"
++
++	"github.com/xtls/xray-core/common/icstats"
++)
++
++// RFC 1951, §3.2.4. Блоки без сжатия не требуют словаря на каждую сессию.
++// Пустой блок занимает 5 байт на проводе и 0 байт после декодирования.
++type idleGzip struct {
++	started   bool
++	crc, size uint32
++	last      time.Time
++	failed    bool
++}
++
++func emitBlock(w io.Writer, b []byte) error {
++	n, err := w.Write(b)
++	if n != len(b) && err == nil {
++		return io.ErrShortWrite
++	}
++	return err
++}
++
++func (g *idleGzip) write(w io.Writer, p []byte) (int, error) {
++	if !g.started {
++		if err := emitBlock(w, []byte{31, 139, 8, 0, 0, 0, 0, 0, 0, 255}); err != nil {
++			return 0, err
++		}
++		g.started = true
++	}
++	total := 0
++	for {
++		n := min(len(p), 65535)
++		h := [5]byte{}
++		binary.LittleEndian.PutUint16(h[1:], uint16(n))
++		binary.LittleEndian.PutUint16(h[3:], ^uint16(n))
++		if err := emitBlock(w, h[:]); err != nil {
++			return total, err
++		}
++		if n == 0 {
++			return total, nil
++		}
++		m, err := w.Write(p[:n])
++		total += m
++		if err != nil {
++			return total, err
++		}
++		if m != n {
++			return total, io.ErrShortWrite
++		}
++		g.crc = crc32.Update(g.crc, crc32.IEEETable, p[:n])
++		g.size += uint32(n)
++		p = p[n:]
++		// Завершаем запись пустым блоком (SYNC_FLUSH), иначе декодер
++		// удерживает короткий ответ до следующего сигнала.
++	}
++}
++
++func (g *idleGzip) finish(w io.Writer) error {
++	if !g.started {
++		if _, err := g.write(w, nil); err != nil {
++			return err
++		}
++	}
++	b := [13]byte{1, 0, 0, 255, 255}
++	binary.LittleEndian.PutUint32(b[5:], g.crc)
++	binary.LittleEndian.PutUint32(b[9:], g.size)
++	return emitBlock(w, b[:])
++}
++
++var idleRouteA = os.Getenv("XRAY_XHTTP_IDLE_GZIP_A") == "1"
++
++func useIdleGzip(r *http.Request, route *icstats.Route) bool {
++	return idleRouteA && route == &icstats.Routes[1] && r.Method == "GET" && len(r.Header.Values("Accept-Encoding")) == 1 && r.Header.Get("Accept-Encoding") == "gzip" && r.Header.Get("Range") == ""
++}
++
++func (c *httpServerConn) pulse(interval time.Duration) {
++	t := time.NewTimer(interval)
++	defer t.Stop()
++	for {
++		select {
++		case <-c.Wait():
++			return
++		case <-t.C:
++			c.Lock()
++			if c.Done() || c.idle.failed {
++				c.Unlock()
++				return
++			}
++			left := interval - time.Since(c.idle.last)
++			if left <= 0 {
++				_, err := c.writeLocked(nil)
++				if err != nil {
++					c.Unlock()
++					c.Close()
++					return
++				}
++				c.route.Pulses.Add(1)
++				left = interval
++			}
++			c.Unlock()
++			t.Reset(left)
++		}
++	}
++}
+diff --git a/transport/internet/splithttp/idle_gzip_test.go b/transport/internet/splithttp/idle_gzip_test.go
+new file mode 100644
+index 0000000..7ef9b1a
+--- /dev/null
++++ b/transport/internet/splithttp/idle_gzip_test.go
+@@ -0,0 +1,1280 @@
++package splithttp
++
++import (
++	"bytes"
++	"compress/gzip"
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"hash/crc32"
++	"io"
++	"sync"
++	"testing"
++	"time"
++)
++
++const maxDeflateStoredBlock = 65535
++
++// makePatternData создаёт детерминированный буфер заданного размера без внешних зависимостей.
++func makePatternData(size int, seed byte) []byte {
++	data := make([]byte, size)
++	x := uint32(seed)*0x9e3779b1 + 0x1234567
++	if x == 0 {
++		x = 1
++	}
++	for i := range data {
++		x ^= x << 13
++		x ^= x >> 17
++		x ^= x << 5
++		data[i] = byte(x)
++	}
++	return data
++}
++
++// skipGzipHeader проверяет заголовок RFC 1952 и возвращает смещение начала DEFLATE-потока.
++func skipGzipHeader(t *testing.T, raw []byte) int {
++	t.Helper()
++	if len(raw) < 10 {
++		t.Fatalf("заголовок gzip слишком короткий: %d байт", len(raw))
++	}
++	if raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 0x08 {
++		t.Fatalf("некорректная сигнатура заголовка gzip: %x %x %x", raw[0], raw[1], raw[2])
++	}
++
++	flg := raw[3]
++	pos := 10
++
++	// FEXTRA
++	if flg&0x04 != 0 {
++		if pos+2 > len(raw) {
++			t.Fatalf("обрезано поле FEXTRA в заголовке gzip")
++		}
++		xlen := int(binary.LittleEndian.Uint16(raw[pos : pos+2]))
++		pos += 2 + xlen
++		if pos > len(raw) {
++			t.Fatalf("данные FEXTRA выходят за пределы буфера")
++		}
++	}
++	// FNAME
++	if flg&0x08 != 0 {
++		idx := bytes.IndexByte(raw[pos:], 0)
++		if idx < 0 {
++			t.Fatalf("нет завершающего нуля для FNAME в заголовке gzip")
++		}
++		pos += idx + 1
++	}
++	// FCOMMENT
++	if flg&0x10 != 0 {
++		idx := bytes.IndexByte(raw[pos:], 0)
++		if idx < 0 {
++			t.Fatalf("нет завершающего нуля для FCOMMENT в заголовке gzip")
++		}
++		pos += idx + 1
++	}
++	// FHCRC
++	if flg&0x02 != 0 {
++		if pos+2 > len(raw) {
++			t.Fatalf("обрезано поле FHCRC в заголовке gzip")
++		}
++		pos += 2
++	}
++	return pos
++}
++
++// parseNonFinalStoredBlocks разбирает последовательность нефинальных DEFLATE stored-блоков до finish.
++func parseNonFinalStoredBlocks(t *testing.T, rawBlocks []byte) (payload []byte, blockCount int, emptyBlockCount int) {
++	t.Helper()
++	pos := 0
++	for pos < len(rawBlocks) {
++		if len(rawBlocks)-pos < 5 {
++			t.Fatalf("неполный заголовок stored-блока на смещении %d: осталось %d байт", pos, len(rawBlocks)-pos)
++		}
++		hdr := rawBlocks[pos]
++		bfinal := hdr & 0x01
++		btype := (hdr >> 1) & 0x03
++		if bfinal != 0 {
++			t.Fatalf("до вызова finish обнаружен финальный блок (BFINAL=1) на смещении %d", pos)
++		}
++		if btype != 0 {
++			t.Fatalf("ожидался DEFLATE stored-блок (BTYPE=00), получено BTYPE=%02b на смещении %d", btype, pos)
++		}
++
++		blockLen := binary.LittleEndian.Uint16(rawBlocks[pos+1 : pos+3])
++		blockNLen := binary.LittleEndian.Uint16(rawBlocks[pos+3 : pos+5])
++		if blockNLen != ^blockLen {
++			t.Fatalf("некорректный NLEN на смещении %d: LEN=0x%04x NLEN=0x%04x", pos, blockLen, blockNLen)
++		}
++
++		pos += 5
++		if pos+int(blockLen) > len(rawBlocks) {
++			t.Fatalf("данные stored-блока выходят за пределы буфера: len=%d, осталось=%d", blockLen, len(rawBlocks)-pos)
++		}
++		if blockLen == 0 {
++			emptyBlockCount++
++		} else {
++			payload = append(payload, rawBlocks[pos:pos+int(blockLen)]...)
++		}
++		pos += int(blockLen)
++		blockCount++
++	}
++	return payload, blockCount, emptyBlockCount
++}
++
++// verifyGzipBytes проверяет заголовок, трейлер (CRC32, ISIZE) и распаковку стандартным gzip.Reader.
++func verifyGzipBytes(raw, want []byte) error {
++	if len(raw) < 18 {
++		return fmt.Errorf("слишком короткий gzip-поток: %d байт", len(raw))
++	}
++	if raw[0] != 0x1f || raw[1] != 0x8b || raw[2] != 0x08 {
++		return fmt.Errorf("некорректная сигнатура gzip: %x %x %x", raw[0], raw[1], raw[2])
++	}
++
++	gotCRC := binary.LittleEndian.Uint32(raw[len(raw)-8 : len(raw)-4])
++	wantCRC := crc32.ChecksumIEEE(want)
++	if gotCRC != wantCRC {
++		return fmt.Errorf("несовпадение CRC32 в трейлере: получено 0x%08x, ожидалось 0x%08x", gotCRC, wantCRC)
++	}
++
++	gotSize := binary.LittleEndian.Uint32(raw[len(raw)-4:])
++	wantSize := uint32(len(want))
++	if gotSize != wantSize {
++		return fmt.Errorf("несовпадение ISIZE в трейлере: получено %d, ожидалось %d", gotSize, wantSize)
++	}
++
++	r := bytes.NewReader(raw)
++	gr, err := gzip.NewReader(r)
++	if err != nil {
++		return fmt.Errorf("ошибка gzip.NewReader: %w", err)
++	}
++	gr.Multistream(false)
++
++	got, err := io.ReadAll(gr)
++	if err != nil {
++		_ = gr.Close()
++		return fmt.Errorf("ошибка чтения из gzip.Reader: %w", err)
++	}
++	if err := gr.Close(); err != nil {
++		return fmt.Errorf("ошибка закрытия gzip.Reader: %w", err)
++	}
++	if r.Len() != 0 {
++		return fmt.Errorf("после завершения gzip остались лишние байты: %d", r.Len())
++	}
++	if !bytes.Equal(got, want) {
++		return fmt.Errorf("распакованные данные не совпадают: получено %d байт, ожидалось %d байт", len(got), len(want))
++	}
++	return nil
++}
++
++func decodeAndVerifyGzip(t *testing.T, raw, want []byte) {
++	t.Helper()
++	if err := verifyGzipBytes(raw, want); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// switchableWriter позволяет включать ошибку записи после заданного числа байт.
++type switchableWriter struct {
++	buf     bytes.Buffer
++	fail    bool
++	rem     int
++	failErr error
++}
++
++func (w *switchableWriter) setFailAfter(n int, err error) {
++	w.fail = true
++	w.rem = n
++	w.failErr = err
++}
++
++func (w *switchableWriter) Write(p []byte) (int, error) {
++	if !w.fail {
++		return w.buf.Write(p)
++	}
++	if w.rem <= 0 {
++		return 0, w.failErr
++	}
++	if len(p) <= w.rem {
++		w.rem -= len(p)
++		return w.buf.Write(p)
++	}
++	n, _ := w.buf.Write(p[:w.rem])
++	w.rem = 0
++	return n, w.failErr
++}
++
++func TestIdleGzipRoundtrip(t *testing.T) {
++	t.Run("пустой поток через nil", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++
++		n, err := g.write(&buf, nil)
++		if err != nil {
++			t.Fatalf("write(nil) вернул ошибку: %v", err)
++		}
++		if n != 0 {
++			t.Fatalf("write(nil) вернул n=%d, ожидалось 0", n)
++		}
++
++		hdrLen := skipGzipHeader(t, buf.Bytes())
++		parsed, blocks, emptyBlocks := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++		if len(parsed) != 0 || blocks != 1 || emptyBlocks != 1 {
++			t.Fatalf("после write(nil) ожидался 1 пустой stored-блок, получено: data=%d, blocks=%d, empty=%d",
++				len(parsed), blocks, emptyBlocks)
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), nil)
++	})
++
++	t.Run("несколько пустых блоков подряд", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++
++		const count = 5
++		prevLen := 0
++		for i := 0; i < count; i++ {
++			n, err := g.write(&buf, nil)
++			if err != nil {
++				t.Fatalf("write(nil) #%d вернул ошибку: %v", i, err)
++			}
++			if n != 0 {
++				t.Fatalf("write(nil) #%d вернул n=%d, ожидалось 0", i, n)
++			}
++			if i > 0 && buf.Len() != prevLen+5 {
++				t.Fatalf("write(nil) #%d записал %d байт, ожидалось 5 байт пустого stored-блока", i, buf.Len()-prevLen)
++			}
++			prevLen = buf.Len()
++		}
++
++		hdrLen := skipGzipHeader(t, buf.Bytes())
++		parsed, blocks, emptyBlocks := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++		if len(parsed) != 0 || blocks != count || emptyBlocks != count {
++			t.Fatalf("ожидалось %d пустых блоков, получено: data=%d, blocks=%d, empty=%d",
++				count, len(parsed), blocks, emptyBlocks)
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), nil)
++	})
++
++	t.Run("одиночная запись", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		want := []byte("проверка потокового gzip без сжатия")
++
++		n, err := g.write(&buf, want)
++		if err != nil {
++			t.Fatalf("write вернул ошибку: %v", err)
++		}
++		if n != len(want) {
++			t.Fatalf("write вернул n=%d, ожидалось %d", n, len(want))
++		}
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want)
++	})
++
++	t.Run("чередование данных и пустых блоков nil", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		parts := [][]byte{
++			nil,
++			[]byte("начало потока; "),
++			nil,
++			nil,
++			makePatternData(1024, 3),
++			[]byte("середина; "),
++			nil,
++			makePatternData(4096, 9),
++			nil,
++		}
++
++		var want bytes.Buffer
++		for i, p := range parts {
++			n, err := g.write(&buf, p)
++			if err != nil {
++				t.Fatalf("write #%d вернул ошибку: %v", i, err)
++			}
++			if n != len(p) {
++				t.Fatalf("write #%d вернул n=%d, ожидалось %d", i, n, len(p))
++			}
++			want.Write(p)
++		}
++
++		hdrLen := skipGzipHeader(t, buf.Bytes())
++		parsed, _, emptyBlocks := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++		if emptyBlocks < 5 {
++			t.Fatalf("ожидалось не менее 5 пустых блоков, получено %d", emptyBlocks)
++		}
++		if !bytes.Equal(parsed, want.Bytes()) {
++			t.Fatalf("данные stored-блоков до finish не совпадают с записанными")
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want.Bytes())
++	})
++
++	t.Run("все значения байтов 0..255", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		want := make([]byte, 256)
++		for i := range want {
++			want[i] = byte(i)
++		}
++
++		n, err := g.write(&buf, want)
++		if err != nil || n != len(want) {
++			t.Fatalf("write вернул (%d, %v), ожидалось (%d, nil)", n, err, len(want))
++		}
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want)
++	})
++
++	t.Run("повторяющиеся данные хранятся без сжатия", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		want := bytes.Repeat([]byte{'A'}, 100000)
++
++		n, err := g.write(&buf, want)
++		if err != nil || n != len(want) {
++			t.Fatalf("write вернул (%d, %v), ожидалось (%d, nil)", n, err, len(want))
++		}
++		if buf.Len() < len(want) {
++			t.Fatalf("данные были сжаты (%d < %d), ожидались stored-блоки без сжатия", buf.Len(), len(want))
++		}
++
++		hdrLen := skipGzipHeader(t, buf.Bytes())
++		parsed, blocks, emptyBlocks := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++		if blocks-emptyBlocks < 2 {
++			t.Fatalf("для 100000 байт ожидалось не менее 2 непустых stored-блоков, получено %d", blocks-emptyBlocks)
++		}
++		if !bytes.Equal(parsed, want) {
++			t.Fatalf("данные stored-блоков не совпадают с исходными")
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want)
++	})
++}
++
++func TestIdleGzipCRC(t *testing.T) {
++	buildStream := func(t *testing.T, chunks ...[]byte) (raw []byte, want []byte) {
++		t.Helper()
++		var g idleGzip
++		var buf bytes.Buffer
++		var all bytes.Buffer
++		for _, c := range chunks {
++			n, err := g.write(&buf, c)
++			if err != nil || n != len(c) {
++				t.Fatalf("write вернул (%d, %v), ожидалось (%d, nil)", n, err, len(c))
++			}
++			all.Write(c)
++		}
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		return buf.Bytes(), all.Bytes()
++	}
++
++	t.Run("контрольная сумма и ISIZE для разных потоков", func(t *testing.T) {
++		cases := []struct {
++			name   string
++			chunks [][]byte
++		}{
++			{
++				name:   "пустой поток",
++				chunks: [][]byte{nil},
++			},
++			{
++				name:   "несколько чанков с nil",
++				chunks: [][]byte{nil, []byte("abc"), nil, []byte("def12345"), nil},
++			},
++			{
++				name:   "поток больше одного блока 65535",
++				chunks: [][]byte{makePatternData(maxDeflateStoredBlock+777, 17)},
++			},
++		}
++
++		for _, tc := range cases {
++			t.Run(tc.name, func(t *testing.T) {
++				raw, want := buildStream(t, tc.chunks...)
++				decodeAndVerifyGzip(t, raw, want)
++			})
++		}
++	})
++
++	raw, want := buildStream(t, makePatternData(2048, 42))
++	decodeAndVerifyGzip(t, raw, want)
++
++	checkErrChecksum := func(t *testing.T, mutated []byte) {
++		t.Helper()
++		gr, err := gzip.NewReader(bytes.NewReader(mutated))
++		if err != nil {
++			t.Fatalf("gzip.NewReader неожиданно упал на заголовке: %v", err)
++		}
++		_, err = io.ReadAll(gr)
++		if err == nil {
++			err = gr.Close()
++		} else {
++			_ = gr.Close()
++		}
++		if !errors.Is(err, gzip.ErrChecksum) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", gzip.ErrChecksum, err)
++		}
++	}
++
++	t.Run("повреждение байта полезной нагрузки", func(t *testing.T) {
++		hdrLen := skipGzipHeader(t, raw)
++		payloadOffset := -1
++		pos := hdrLen
++		for pos+5 <= len(raw)-8 {
++			blockLen := int(binary.LittleEndian.Uint16(raw[pos+1 : pos+3]))
++			pos += 5
++			if blockLen > 0 {
++				payloadOffset = pos
++				break
++			}
++		}
++		if payloadOffset < 0 || payloadOffset >= len(raw)-8 {
++			t.Fatalf("не найден непустой stored-блок для порчи данных")
++		}
++
++		mutated := append([]byte(nil), raw...)
++		mutated[payloadOffset] ^= 0x01
++		checkErrChecksum(t, mutated)
++	})
++
++	t.Run("повреждение CRC32 в трейлере", func(t *testing.T) {
++		mutated := append([]byte(nil), raw...)
++		mutated[len(mutated)-8] ^= 0x80
++		checkErrChecksum(t, mutated)
++	})
++
++	t.Run("повреждение ISIZE в трейлере", func(t *testing.T) {
++		mutated := append([]byte(nil), raw...)
++		mutated[len(mutated)-4] ^= 0x01
++		checkErrChecksum(t, mutated)
++	})
++}
++
++func TestIdleGzipBlockBoundaries65535(t *testing.T) {
++	sizes := []int{
++		1,
++		maxDeflateStoredBlock - 1,
++		maxDeflateStoredBlock,
++		maxDeflateStoredBlock + 1,
++		2*maxDeflateStoredBlock - 1,
++		2 * maxDeflateStoredBlock,
++		2*maxDeflateStoredBlock + 1,
++		3*maxDeflateStoredBlock + 17,
++	}
++
++	for idx, size := range sizes {
++		t.Run(fmt.Sprintf("одна_запись_%d", size), func(t *testing.T) {
++			var g idleGzip
++			var buf bytes.Buffer
++			want := makePatternData(size, byte(idx+1))
++
++			n, err := g.write(&buf, want)
++			if err != nil {
++				t.Fatalf("write(%d) вернул ошибку: %v", size, err)
++			}
++			if n != size {
++				t.Fatalf("write(%d) вернул n=%d", size, n)
++			}
++
++			hdrLen := skipGzipHeader(t, buf.Bytes())
++			parsed, blocks, emptyBlocks := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++			minBlocks := (size + maxDeflateStoredBlock - 1) / maxDeflateStoredBlock
++			if blocks-emptyBlocks < minBlocks {
++				t.Fatalf("для %d байт ожидалось не менее %d непустых stored-блоков, получено %d",
++					size, minBlocks, blocks-emptyBlocks)
++			}
++			if !bytes.Equal(parsed, want) {
++				t.Fatalf("данные stored-блоков не совпадают для размера %d", size)
++			}
++
++			if err := g.finish(&buf); err != nil {
++				t.Fatalf("finish вернул ошибку: %v", err)
++			}
++			decodeAndVerifyGzip(t, buf.Bytes(), want)
++		})
++	}
++
++	t.Run("составные записи через границу 65535", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		chunks := [][]byte{
++			makePatternData(maxDeflateStoredBlock, 1),
++			makePatternData(1, 2),
++			nil,
++			makePatternData(maxDeflateStoredBlock+1, 3),
++			makePatternData(maxDeflateStoredBlock-1, 4),
++			nil,
++			makePatternData(2*maxDeflateStoredBlock+3, 5),
++		}
++
++		var want bytes.Buffer
++		for i, c := range chunks {
++			n, err := g.write(&buf, c)
++			if err != nil || n != len(c) {
++				t.Fatalf("write #%d вернул (%d, %v), ожидалось (%d, nil)", i, n, err, len(c))
++			}
++			want.Write(c)
++		}
++
++		hdrLen := skipGzipHeader(t, buf.Bytes())
++		parsed, _, _ := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++		if !bytes.Equal(parsed, want.Bytes()) {
++			t.Fatalf("данные stored-блоков при составной записи не совпадают")
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want.Bytes())
++	})
++}
++
++func TestIdleGzipMultiMegabyte(t *testing.T) {
++	t.Run("одна запись 4 МБ с хвостом", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		const size = 4*1024*1024 + 12345
++		want := makePatternData(size, 77)
++
++		n, err := g.write(&buf, want)
++		if err != nil {
++			t.Fatalf("write(%d) вернул ошибку: %v", size, err)
++		}
++		if n != size {
++			t.Fatalf("write(%d) вернул n=%d", size, n)
++		}
++		if buf.Len() < size {
++			t.Fatalf("размер выходного буфера меньше входных данных: %d < %d", buf.Len(), size)
++		}
++
++		hdrLen := skipGzipHeader(t, buf.Bytes())
++		parsed, blocks, emptyBlocks := parseNonFinalStoredBlocks(t, buf.Bytes()[hdrLen:])
++		minBlocks := (size + maxDeflateStoredBlock - 1) / maxDeflateStoredBlock
++		if blocks-emptyBlocks < minBlocks {
++			t.Fatalf("ожидалось не менее %d непустых stored-блоков, получено %d", minBlocks, blocks-emptyBlocks)
++		}
++		if !bytes.Equal(parsed, want) {
++			t.Fatalf("данные stored-блоков не совпадают с исходными")
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want)
++	})
++
++	t.Run("несколько МБ разными чанками и пустыми блоками", func(t *testing.T) {
++		var g idleGzip
++		var buf bytes.Buffer
++		const totalSize = 3*1024*1024 + 54321
++		want := makePatternData(totalSize, 91)
++
++		chunkSizes := []int{1023, maxDeflateStoredBlock, maxDeflateStoredBlock + 1, 131072, 512000, 33333}
++		offset := 0
++		step := 0
++		for offset < len(want) {
++			if step%3 == 0 {
++				n, err := g.write(&buf, nil)
++				if err != nil || n != 0 {
++					t.Fatalf("write(nil) на шаге %d вернул (%d, %v)", step, n, err)
++				}
++			}
++			sz := chunkSizes[step%len(chunkSizes)]
++			if offset+sz > len(want) {
++				sz = len(want) - offset
++			}
++			chunk := want[offset : offset+sz]
++			n, err := g.write(&buf, chunk)
++			if err != nil || n != len(chunk) {
++				t.Fatalf("write на шаге %d вернул (%d, %v), ожидалось (%d, nil)", step, n, err, len(chunk))
++			}
++			offset += sz
++			step++
++		}
++
++		if err := g.finish(&buf); err != nil {
++			t.Fatalf("finish вернул ошибку: %v", err)
++		}
++		decodeAndVerifyGzip(t, buf.Bytes(), want)
++	})
++}
++
++func TestIdleGzipWriterErrors(t *testing.T) {
++	errBoom := errors.New("искусственная ошибка writer")
++
++	t.Run("ошибка при первом write с данными", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++		w.setFailAfter(0, errBoom)
++
++		payload := []byte("данные")
++		n, err := g.write(w, payload)
++		if !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", errBoom, err)
++		}
++		if n < 0 || n > len(payload) {
++			t.Fatalf("некорректное число записанных байт n=%d при длине %d", n, len(payload))
++		}
++	})
++
++	t.Run("ошибка при первом write с nil", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++		w.setFailAfter(0, errBoom)
++
++		n, err := g.write(w, nil)
++		if !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", errBoom, err)
++		}
++		if n != 0 {
++			t.Fatalf("для write(nil) ожидалось n=0, получено %d", n)
++		}
++	})
++
++	t.Run("ошибка в середине заголовка gzip", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++		w.setFailAfter(5, errBoom)
++
++		payload := []byte("тест заголовка")
++		n, err := g.write(w, payload)
++		if !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", errBoom, err)
++		}
++		if n < 0 || n > len(payload) {
++			t.Fatalf("некорректное n=%d при длине %d", n, len(payload))
++		}
++	})
++
++	t.Run("ошибка внутри первого stored-блока", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++		w.setFailAfter(10+5+16, errBoom)
++
++		payload := makePatternData(128, 5)
++		n, err := g.write(w, payload)
++		if !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", errBoom, err)
++		}
++		if n < 0 || n > len(payload) {
++			t.Fatalf("некорректное n=%d при длине %d", n, len(payload))
++		}
++	})
++
++	t.Run("ошибка во втором stored-блоке при записи больше 65535", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++		w.setFailAfter(10+5+maxDeflateStoredBlock+10, errBoom)
++
++		payload := makePatternData(2*maxDeflateStoredBlock+100, 8)
++		n, err := g.write(w, payload)
++		if !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", errBoom, err)
++		}
++		if n < 0 || n > len(payload) {
++			t.Fatalf("некорректное n=%d при длине %d", n, len(payload))
++		}
++	})
++
++	t.Run("ошибка при отправке пустого блока nil после успешной записи", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++
++		if _, err := g.write(w, []byte("успешная запись")); err != nil {
++			t.Fatalf("первая запись неожиданно завершилась ошибкой: %v", err)
++		}
++		w.setFailAfter(2, errBoom)
++
++		n, err := g.write(w, nil)
++		if !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", errBoom, err)
++		}
++		if n != 0 {
++			t.Fatalf("для write(nil) ожидалось n=0, получено %d", n)
++		}
++	})
++
++	t.Run("ошибка в начале finish", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++
++		if _, err := g.write(w, []byte("данные перед finish")); err != nil {
++			t.Fatalf("write вернул ошибку: %v", err)
++		}
++		w.setFailAfter(0, errBoom)
++
++		if err := g.finish(w); !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v в finish, получено: %v", errBoom, err)
++		}
++	})
++
++	t.Run("ошибка в середине finish", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++
++		if _, err := g.write(w, []byte("данные перед частичным finish")); err != nil {
++			t.Fatalf("write вернул ошибку: %v", err)
++		}
++		// Пропускаем первые 6 байт (часть финального блока/трейлера), затем возвращаем ошибку.
++		w.setFailAfter(6, errBoom)
++
++		if err := g.finish(w); !errors.Is(err, errBoom) {
++			t.Fatalf("ожидалась ошибка %v в середине finish, получено: %v", errBoom, err)
++		}
++	})
++
++	t.Run("проброс io.ErrShortWrite", func(t *testing.T) {
++		var g idleGzip
++		w := &switchableWriter{}
++		w.setFailAfter(1, io.ErrShortWrite)
++
++		if _, err := g.write(w, []byte("короткая запись")); !errors.Is(err, io.ErrShortWrite) {
++			t.Fatalf("ожидалась ошибка %v, получено: %v", io.ErrShortWrite, err)
++		}
++
++		var g2 idleGzip
++		w2 := &switchableWriter{}
++		if _, err := g2.write(w2, []byte("ок")); err != nil {
++			t.Fatalf("write вернул ошибку: %v", err)
++		}
++		w2.setFailAfter(1, io.ErrShortWrite)
++		if err := g2.finish(w2); !errors.Is(err, io.ErrShortWrite) {
++			t.Fatalf("в finish ожидалась ошибка %v, получено: %v", io.ErrShortWrite, err)
++		}
++	})
++}
++
++// pipeReaderState безопасно собирает вывод gzip.Reader поверх io.Pipe без блокировки читателя.
++type pipeReaderState struct {
++	mu     sync.Mutex
++	buf    bytes.Buffer
++	err    error
++	done   bool
++	notify chan struct{}
++}
++
++func newPipeReaderState() *pipeReaderState {
++	return &pipeReaderState{
++		notify: make(chan struct{}, 1),
++	}
++}
++
++func (s *pipeReaderState) signal() {
++	select {
++	case s.notify <- struct{}{}:
++	default:
++	}
++}
++
++func (s *pipeReaderState) expectNoRead(t *testing.T, wait time.Duration) {
++	t.Helper()
++	timer := time.NewTimer(wait)
++	defer timer.Stop()
++
++	for {
++		s.mu.Lock()
++		n := s.buf.Len()
++		done := s.done
++		err := s.err
++		s.mu.Unlock()
++		if n > 0 || done {
++			t.Fatalf("неожиданное чтение до finish: байт=%d, done=%v, err=%v", n, done, err)
++		}
++
++		select {
++		case <-s.notify:
++		case <-timer.C:
++			s.mu.Lock()
++			n = s.buf.Len()
++			done = s.done
++			err = s.err
++			s.mu.Unlock()
++			if n > 0 || done {
++				t.Fatalf("неожиданное чтение к моменту таймаута до finish: байт=%d, done=%v, err=%v", n, done, err)
++			}
++			return
++		}
++	}
++}
++
++func (s *pipeReaderState) readExact(t *testing.T, want []byte, timeout time.Duration) {
++	t.Helper()
++	timer := time.NewTimer(timeout)
++	defer timer.Stop()
++
++	for {
++		s.mu.Lock()
++		if s.buf.Len() >= len(want) {
++			if s.buf.Len() > len(want) {
++				gotLen := s.buf.Len()
++				s.mu.Unlock()
++				t.Fatalf("получено больше байт, чем ожидалось до finish: %d > %d", gotLen, len(want))
++			}
++			got := make([]byte, len(want))
++			_, _ = s.buf.Read(got)
++			done := s.done
++			err := s.err
++			s.mu.Unlock()
++
++			if done {
++				t.Fatalf("поток неожиданно завершился до finish (err=%v)", err)
++			}
++			if !bytes.Equal(got, want) {
++				t.Fatalf("данные из io.Pipe не совпадают с ожидаемыми (длина %d)", len(want))
++			}
++			return
++		}
++		if s.done {
++			gotLen := s.buf.Len()
++			err := s.err
++			s.mu.Unlock()
++			t.Fatalf("поток завершился раньше времени: получено %d из %d байт, err=%v", gotLen, len(want), err)
++		}
++		s.mu.Unlock()
++
++		select {
++		case <-s.notify:
++		case <-timer.C:
++			s.mu.Lock()
++			gotLen := s.buf.Len()
++			done := s.done
++			err := s.err
++			s.mu.Unlock()
++			t.Fatalf("таймаут ожидания %d байт из io.Pipe: получено %d, done=%v, err=%v", len(want), gotLen, done, err)
++		}
++	}
++}
++
++func (s *pipeReaderState) expectEOF(t *testing.T, closeErrCh <-chan error, timeout time.Duration) {
++	t.Helper()
++	timer := time.NewTimer(timeout)
++	defer timer.Stop()
++
++	for {
++		s.mu.Lock()
++		done := s.done
++		leftover := s.buf.Len()
++		err := s.err
++		s.mu.Unlock()
++		if done {
++			if leftover != 0 {
++				t.Fatalf("после finish остались непрочитанные байты: %d", leftover)
++			}
++			if !errors.Is(err, io.EOF) {
++				t.Fatalf("после finish ожидался io.EOF, получено: %v", err)
++			}
++			select {
++			case cerr := <-closeErrCh:
++				if cerr != nil {
++					t.Fatalf("ошибка закрытия gzip.Reader: %v", cerr)
++				}
++			case <-timer.C:
++				t.Fatalf("таймаут ожидания закрытия gzip.Reader")
++			}
++			return
++		}
++
++		select {
++		case <-s.notify:
++		case <-timer.C:
++			t.Fatalf("таймаут ожидания io.EOF после finish")
++		}
++	}
++}
++
++func runWithTimeout(t *testing.T, timeout time.Duration, desc string, onTimeout func(), fn func() error) {
++	t.Helper()
++	done := make(chan error, 1)
++	go func() {
++		done <- fn()
++	}()
++
++	timer := time.NewTimer(timeout)
++	defer timer.Stop()
++
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("%s: %v", desc, err)
++		}
++	case <-timer.C:
++		if onTimeout != nil {
++			onTimeout()
++		}
++		<-done
++		t.Fatalf("%s: превышен таймаут %v", desc, timeout)
++	}
++}
++
++func startGzipPipeReader(pr *io.PipeReader) (state *pipeReaderState, initCh <-chan error, closeErrCh <-chan error, done <-chan struct{}) {
++	st := newPipeReaderState()
++	initC := make(chan error, 1)
++	closeC := make(chan error, 1)
++	doneC := make(chan struct{})
++
++	go func() {
++		defer close(doneC)
++		gr, err := gzip.NewReader(pr)
++		initC <- err
++		if err != nil {
++			return
++		}
++		gr.Multistream(false)
++
++		buf := make([]byte, 4096)
++		for {
++			n, rerr := gr.Read(buf)
++			st.mu.Lock()
++			if n > 0 {
++				st.buf.Write(buf[:n])
++			}
++			if rerr != nil {
++				st.err = rerr
++				st.done = true
++			}
++			st.mu.Unlock()
++			st.signal()
++			if rerr != nil {
++				closeC <- gr.Close()
++				return
++			}
++		}
++	}()
++
++	return st, initC, closeC, doneC
++}
++
++func TestIdleGzipPipeTimeoutsBeforeFinish(t *testing.T) {
++	const (
++		opTimeout     = 2 * time.Second
++		noReadTimeout = 100 * time.Millisecond
++	)
++
++	t.Run("несколько пустых блоков до finish не дают данных и EOF", func(t *testing.T) {
++		pr, pw := io.Pipe()
++		state, initCh, closeErrCh, readerDone := startGzipPipeReader(pr)
++		abortPipe := func() {
++			_ = pw.Close()
++			_ = pr.Close()
++		}
++		defer func() {
++			abortPipe()
++			<-readerDone
++		}()
++
++		var g idleGzip
++		for i := 0; i < 5; i++ {
++			runWithTimeout(t, opTimeout, fmt.Sprintf("write(nil) #%d", i), abortPipe, func() error {
++				n, err := g.write(pw, nil)
++				if err != nil {
++					return err
++				}
++				if n != 0 {
++					return fmt.Errorf("ожидалось n=0, получено %d", n)
++				}
++				return nil
++			})
++		}
++
++		select {
++		case err := <-initCh:
++			if err != nil {
++				t.Fatalf("ошибка инициализации gzip.Reader: %v", err)
++			}
++		case <-time.After(opTimeout):
++			t.Fatalf("таймаут инициализации gzip.Reader")
++		}
++
++		// До finish после нескольких пустых блоков чтение должно блокироваться до таймаута.
++		state.expectNoRead(t, noReadTimeout)
++
++		for i := 0; i < 3; i++ {
++			runWithTimeout(t, opTimeout, fmt.Sprintf("повторный write(nil) #%d", i), abortPipe, func() error {
++				n, err := g.write(pw, nil)
++				if err != nil {
++					return err
++				}
++				if n != 0 {
++					return fmt.Errorf("ожидалось n=0, получено %d", n)
++				}
++				return nil
++			})
++		}
++		state.expectNoRead(t, noReadTimeout)
++
++		runWithTimeout(t, opTimeout, "finish", abortPipe, func() error {
++			if err := g.finish(pw); err != nil {
++				return err
++			}
++			return pw.Close()
++		})
++		state.expectEOF(t, closeErrCh, opTimeout)
++	})
++
++	t.Run("данные и пустые блоки через io.Pipe до finish", func(t *testing.T) {
++		pr, pw := io.Pipe()
++		state, initCh, closeErrCh, readerDone := startGzipPipeReader(pr)
++		abortPipe := func() {
++			_ = pw.Close()
++			_ = pr.Close()
++		}
++		defer func() {
++			abortPipe()
++			<-readerDone
++		}()
++
++		var g idleGzip
++
++		// Сначала отправляем несколько пустых блоков и проверяем таймаут чтения.
++		for i := 0; i < 4; i++ {
++			runWithTimeout(t, opTimeout, fmt.Sprintf("начальный write(nil) #%d", i), abortPipe, func() error {
++				_, err := g.write(pw, nil)
++				return err
++			})
++		}
++		select {
++		case err := <-initCh:
++			if err != nil {
++				t.Fatalf("ошибка инициализации gzip.Reader: %v", err)
++			}
++		case <-time.After(opTimeout):
++			t.Fatalf("таймаут инициализации gzip.Reader")
++		}
++		state.expectNoRead(t, noReadTimeout)
++
++		// Отправляем первый фрагмент и пустой блок для сброса буфера flate-декодера до finish.
++		part1 := []byte("первое потоковое сообщение до finish")
++		runWithTimeout(t, opTimeout, "write(part1)", abortPipe, func() error {
++			n, err := g.write(pw, part1)
++			if err != nil {
++				return err
++			}
++			if n != len(part1) {
++				return fmt.Errorf("ожидалось n=%d, получено %d", len(part1), n)
++			}
++			_, err = g.write(pw, nil)
++			return err
++		})
++		state.readExact(t, part1, opTimeout)
++
++		// После получения данных новые пустые блоки снова должны приводить к таймауту чтения.
++		for i := 0; i < 4; i++ {
++			runWithTimeout(t, opTimeout, fmt.Sprintf("промежуточный write(nil) #%d", i), abortPipe, func() error {
++				_, err := g.write(pw, nil)
++				return err
++			})
++		}
++		state.expectNoRead(t, noReadTimeout)
++
++		// Отправляем крупный фрагмент через границу 65535 и проверяем доставку до finish.
++		part2 := makePatternData(maxDeflateStoredBlock+512, 19)
++		runWithTimeout(t, opTimeout, "write(part2)", abortPipe, func() error {
++			n, err := g.write(pw, part2)
++			if err != nil {
++				return err
++			}
++			if n != len(part2) {
++				return fmt.Errorf("ожидалось n=%d, получено %d", len(part2), n)
++			}
++			_, err = g.write(pw, nil)
++			return err
++		})
++		state.readExact(t, part2, opTimeout)
++
++		for i := 0; i < 3; i++ {
++			runWithTimeout(t, opTimeout, fmt.Sprintf("финальный write(nil) #%d", i), abortPipe, func() error {
++				_, err := g.write(pw, nil)
++				return err
++			})
++		}
++		state.expectNoRead(t, noReadTimeout)
++
++		runWithTimeout(t, opTimeout, "finish", abortPipe, func() error {
++			if err := g.finish(pw); err != nil {
++				return err
++			}
++			return pw.Close()
++		})
++		state.expectEOF(t, closeErrCh, opTimeout)
++	})
++}
++
++func TestIdleGzipParallelStreams(t *testing.T) {
++	t.Run("параллельные буферные потоки", func(t *testing.T) {
++		const workers = 16
++		sizes := []int{
++			0,
++			1,
++			128,
++			maxDeflateStoredBlock - 1,
++			maxDeflateStoredBlock,
++			maxDeflateStoredBlock + 1,
++			2*maxDeflateStoredBlock + 19,
++			200 * 1024,
++		}
++
++		start := make(chan struct{})
++		errCh := make(chan error, workers)
++		var wg sync.WaitGroup
++
++		for id := 0; id < workers; id++ {
++			wg.Add(1)
++			go func(workerID int) {
++				defer wg.Done()
++				<-start
++
++				var g idleGzip
++				var buf bytes.Buffer
++				size := sizes[workerID%len(sizes)]
++				want := makePatternData(size, byte(workerID+1))
++
++				// Пустой стартовый блок для каждого независимого потока.
++				if n, err := g.write(&buf, nil); err != nil || n != 0 {
++					errCh <- fmt.Errorf("поток %d: стартовый write(nil) вернул (%d, %v)", workerID, n, err)
++					return
++				}
++
++				// Записываем данные в несколько приёмов с чередованием пустых блоков.
++				step := 4096 + workerID*731
++				for off := 0; off < len(want); off += step {
++					end := off + step
++					if end > len(want) {
++						end = len(want)
++					}
++					chunk := want[off:end]
++					n, err := g.write(&buf, chunk)
++					if err != nil || n != len(chunk) {
++						errCh <- fmt.Errorf("поток %d: write(%d) вернул (%d, %v)", workerID, len(chunk), n, err)
++						return
++					}
++					if n, err := g.write(&buf, nil); err != nil || n != 0 {
++						errCh <- fmt.Errorf("поток %d: промежуточный write(nil) вернул (%d, %v)", workerID, n, err)
++						return
++					}
++				}
++
++				if err := g.finish(&buf); err != nil {
++					errCh <- fmt.Errorf("поток %d: finish вернул ошибку: %v", workerID, err)
++					return
++				}
++				if err := verifyGzipBytes(buf.Bytes(), want); err != nil {
++					errCh <- fmt.Errorf("поток %d: %w", workerID, err)
++					return
++				}
++			}(id)
++		}
++
++		close(start)
++		wg.Wait()
++		close(errCh)
++
++		for err := range errCh {
++			t.Error(err)
++		}
++	})
++
++	t.Run("параллельные потоки через io.Pipe", func(t *testing.T) {
++		const workers = 6
++		start := make(chan struct{})
++		errCh := make(chan error, workers)
++		var wg sync.WaitGroup
++
++		for id := 0; id < workers; id++ {
++			wg.Add(1)
++			go func(workerID int) {
++				defer wg.Done()
++				<-start
++
++				pr, pw := io.Pipe()
++				want := makePatternData(maxDeflateStoredBlock+workerID*4096+37, byte(workerID+100))
++
++				writeErrCh := make(chan error, 1)
++				go func() {
++					var g idleGzip
++					defer func() {
++						_ = pw.Close()
++					}()
++					if _, err := g.write(pw, nil); err != nil {
++						writeErrCh <- err
++						return
++					}
++					mid := len(want) / 2
++					if n, err := g.write(pw, want[:mid]); err != nil || n != mid {
++						writeErrCh <- fmt.Errorf("write части 1: (%d, %v)", n, err)
++						return
++					}
++					if _, err := g.write(pw, nil); err != nil {
++						writeErrCh <- err
++						return
++					}
++					if n, err := g.write(pw, want[mid:]); err != nil || n != len(want)-mid {
++						writeErrCh <- fmt.Errorf("write части 2: (%d, %v)", n, err)
++						return
++					}
++					if err := g.finish(pw); err != nil {
++						writeErrCh <- err
++						return
++					}
++					writeErrCh <- pw.Close()
++				}()
++
++				gr, err := gzip.NewReader(pr)
++				if err != nil {
++					_ = pr.Close()
++					<-writeErrCh
++					errCh <- fmt.Errorf("pipe-поток %d: gzip.NewReader: %v", workerID, err)
++					return
++				}
++				gr.Multistream(false)
++
++				got, rerr := io.ReadAll(gr)
++				cerr := gr.Close()
++				_ = pr.Close()
++				werr := <-writeErrCh
++
++				if werr != nil {
++					errCh <- fmt.Errorf("pipe-поток %d: ошибка записи: %v", workerID, werr)
++					return
++				}
++				if rerr != nil {
++					errCh <- fmt.Errorf("pipe-поток %d: ошибка чтения: %v", workerID, rerr)
++					return
++				}
++				if cerr != nil {
++					errCh <- fmt.Errorf("pipe-поток %d: ошибка закрытия gzip.Reader: %v", workerID, cerr)
++					return
++				}
++				if !bytes.Equal(got, want) {
++					errCh <- fmt.Errorf("pipe-поток %d: несовпадение данных (%d != %d)", workerID, len(got), len(want))
++					return
++				}
++			}(id)
++		}
++
++		close(start)
++		wg.Wait()
++		close(errCh)
++
++		for err := range errCh {
++			t.Error(err)
++		}
++	})
++}
+diff --git a/transport/internet/splithttp/idle_http_test.go b/transport/internet/splithttp/idle_http_test.go
+new file mode 100644
+index 0000000..ba7236a
+--- /dev/null
++++ b/transport/internet/splithttp/idle_http_test.go
+@@ -0,0 +1,87 @@
++package splithttp
++
++import (
++	"bytes"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/icstats"
++	"github.com/xtls/xray-core/common/signal/done"
++)
++
++func TestIdleHTTPNegotiation(t *testing.T) {
++	old := idleRouteA
++	defer func() { idleRouteA = old }()
++	for _, a := range []string{"gzip", "gzip;q=0", "identity", "", "br, gzip"} {
++		r := httptest.NewRequest("GET", "/", nil)
++		r.Header.Set("Accept-Encoding", a)
++		for _, enabled := range []bool{false, true} {
++			idleRouteA = enabled
++			for i := range icstats.Routes {
++				if useIdleGzip(r, &icstats.Routes[i]) != (enabled && i == 1 && a == "gzip") {
++					t.Fatal(a, enabled, i)
++				}
++			}
++		}
++		r.Header.Add("Accept-Encoding", "identity")
++		if useIdleGzip(r, &icstats.Routes[1]) {
++			t.Fatal("двойной заголовок")
++		}
++	}
++}
++
++func TestIdleHTTPParallel(t *testing.T) {
++	for _, h2 := range []bool{false, true} {
++		var route icstats.Route
++		payload := bytes.Repeat([]byte{0, 255, 42, 19}, 16384)
++		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.Header().Set("Content-Encoding", "gzip")
++			w.(http.Flusher).Flush()
++			c := &httpServerConn{ResponseWriter: w, Instance: done.New(), route: &route, idle: &idleGzip{last: time.Now()}}
++			stopped := make(chan struct{})
++			go func() { defer close(stopped); c.pulse(2 * time.Millisecond) }()
++			time.Sleep(12 * time.Millisecond)
++			for j := 0; j < 4; j++ {
++				if _, err := c.Write(payload); err != nil {
++					t.Error(err)
++					break
++				}
++			}
++			if err := c.Close(); err != nil {
++				t.Error(err)
++			}
++			<-stopped
++		}))
++		srv.EnableHTTP2 = h2
++		srv.StartTLS()
++		client := srv.Client()
++		client.Timeout = 20 * time.Second
++		var wg sync.WaitGroup
++		want := bytes.Repeat(payload, 4)
++		for i := 0; i < 128; i++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				res, err := client.Get(srv.URL)
++				if err != nil {
++					t.Error(err)
++					return
++				}
++				defer res.Body.Close()
++				got, err := io.ReadAll(res.Body)
++				if err != nil || !res.Uncompressed || !bytes.Equal(got, want) || (res.ProtoMajor == 2) != h2 {
++					t.Errorf("HTTP %s: %d, %v", res.Proto, len(got), err)
++				}
++			}()
++		}
++		wg.Wait()
++		srv.Close()
++		if route.Download.Load() != int64(128*len(want)) || route.Pulses.Load() == 0 || route.EncodeErrors.Load() != 0 {
++			t.Fatal("расхождение счётчиков")
++		}
++	}
++}
+diff --git a/transport/internet/splithttp/load037_test.go b/transport/internet/splithttp/load037_test.go
+index 23f0aee..4055aef 100644
+--- a/transport/internet/splithttp/load037_test.go
++++ b/transport/internet/splithttp/load037_test.go
+@@ -29,12 +29,23 @@ func TestXHTTPBoundLoad(t *testing.T) {
+ 		t.Run(proto, func(t *testing.T) {
+ 			const workers, rounds, size = 32, 8, 256 * 1024
+ 			r := &icstats.Routes[0]
++			var headers map[string]string
++			if os.Getenv("XRAY_LOAD_GZIP") == "1" {
++				r = &icstats.Routes[1]
++				headers = map[string]string{"X-Xhttp-Route": "a"}
++				before := r.Encoded.Load()
++				defer func() {
++					if n := r.Encoded.Load() - before; n != workers*rounds+1 {
++						t.Errorf("gzip: %d", n)
++					}
++				}()
++			}
+ 			defer func() {
+ 				t.Logf("overflow=%d busy=%d cancelled=%d conflict=%d late=%d invalid=%d closed=%d gap=%d recovered=%d", r.Overflow.Load(), r.Busy.Load(), r.Cancelled.Load(), r.Conflict.Load(), r.Late.Load(), r.Invalid.Load(), r.Closed.Load(), r.Gap.Load(), r.Recovered.Load())
+ 			}()
+ 			port := tcp.PickPort()
+ 			config := func() *internet.MemoryStreamConfig {
+-				return &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{Path: "/test", Mode: "packet-up", UplinkHTTPMethod: "HEAD", SessionIDPlacement: "cookie", SessionIDKey: "sid", SeqPlacement: "cookie", SeqKey: "seq", UplinkDataPlacement: "header", UplinkDataKey: "X-Data", ScMaxEachPostBytes: &RangeConfig{From: 2048, To: 2048}, ScMinPostsIntervalMs: &RangeConfig{From: 1, To: 1}}}
++				return &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{Headers: headers, Path: "/test", Mode: "packet-up", UplinkHTTPMethod: "HEAD", SessionIDPlacement: "cookie", SessionIDKey: "sid", SeqPlacement: "cookie", SeqKey: "seq", UplinkDataPlacement: "header", UplinkDataKey: "X-Data", ScMaxEachPostBytes: &RangeConfig{From: 2048, To: 2048}, ScMinPostsIntervalMs: &RangeConfig{From: 1, To: 1}}}
+ 			}
+ 			server, client := config(), config()
+ 			if proto == "h2" {
