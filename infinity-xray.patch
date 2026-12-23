@@ -36550,3 +36550,1480 @@ index 0000000..53c26f0
 +		}
 +	})
 +}
+diff --git a/common/icstats/route.go b/common/icstats/route.go
+new file mode 100644
+index 0000000..e19b150
+--- /dev/null
++++ b/common/icstats/route.go
+@@ -0,0 +1,47 @@
++package icstats
++
++import "sync/atomic"
++
++// Число рядов фиксировано. Ни ID сессии, ни адрес клиента в метрики не попадают.
++type Route struct {
++	Active, Bound, Late, Invalid, Duplicate                      atomic.Int64
++	Expired, Overflow, Cancelled, Normal                         atomic.Int64
++	Busy, Closed, Conflict, Gap, Recovered                       atomic.Int64
++	DelayNS, DelayCount, Upload, Download, WaitClosed, BeforeGET atomic.Int64
++}
++
++var Routes [3]Route
++
++func init() {
++	for i, name := range []string{"other", "a", "b"} {
++		r := &Routes[i]
++		prefix := "infinity_xhttp_" + name + "_"
++		metrics = append(metrics, gauge(prefix+"active", "Текущие сессии, включая ожидание GET.", &r.Active))
++		for _, m := range []struct {
++			name, desc string
++			v          *atomic.Int64
++		}{
++			{"bound", "Привязки GET", &r.Bound},
++			{"late", "Повторное обращение к завершённой сессии", &r.Late},
++			{"invalid", "Неверные запросы до создания сессии", &r.Invalid},
++			{"duplicate_get", "Повторные GET", &r.Duplicate},
++			{"no_get", "Истёк таймер привязки GET", &r.Expired},
++			{"overflow", "Переполнение сборки", &r.Overflow},
++			{"cancelled", "Отмена до приёма пакета", &r.Cancelled},
++			{"normal", "Штатные закрытия", &r.Normal},
++			{"busy", "Отклонено при превышении лимита ожидающих", &r.Busy},
++			{"closed", "Запись в закрытую очередь", &r.Closed},
++			{"conflict", "Конфликт режима передачи", &r.Conflict},
++			{"gap", "Разрывы", &r.Gap},
++			{"recovered", "Восстановленные разрывы", &r.Recovered},
++			{"get_wait_ns", "Сумма задержек GET в наносекундах", &r.DelayNS},
++			{"get_wait_count", "GET после загрузки", &r.DelayCount},
++			{"upload_bytes", "Байты принятых пакетов", &r.Upload},
++			{"download_bytes", "Байты записи в поток ответа", &r.Download},
++			{"closed_waiting", "Закрытия при ожидании места", &r.WaitClosed},
++			{"before_get", "Первые записи до GET", &r.BeforeGET},
++		} {
++			metrics = append(metrics, counter(prefix+m.name+"_total", m.desc, m.v))
++		}
++	}
++}
+diff --git a/transport/internet/splithttp/client.go b/transport/internet/splithttp/client.go
+index a2b5f75..09ee556 100644
+--- a/transport/internet/splithttp/client.go
++++ b/transport/internet/splithttp/client.go
+@@ -1,13 +1,12 @@
+ package splithttp
+ 
+ import (
+-	"bytes"
+ 	"context"
+-	"fmt"
++
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptrace"
+-	"sync"
++
+ 	"sync/atomic"
+ 
+ 	"github.com/apernet/quic-go/http3"
+@@ -29,15 +28,15 @@ type DialerClient interface {
+ 	PostPacket(context.Context, string, string, string, buf.MultiBuffer) error
+ }
+ 
++type sessionPoolKey struct{}
++
+ // implements splithttp.DialerClient in terms of direct network connections
++
+ type DefaultDialerClient struct {
+ 	transportConfig *Config
+ 	client          *http.Client
+ 	closed          atomic.Bool
+-	httpVersion     string
+-	// pool of net.Conn, created using dialUploadConn
+-	uploadRawPool  *sync.Pool
+-	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
++	uploadTransport *http.Transport
+ }
+ 
+ func (c *DefaultDialerClient) IsClosed() bool {
+@@ -68,11 +67,13 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 	}
+ 	c.transportConfig.FillStreamRequest(req, sessionId, "")
+ 
+-	wrc = &WaitReadCloser{wait: done.New()}
++	streamCtx, cancel := context.WithCancel(req.Context())
++	req = req.WithContext(streamCtx)
++	wrc = &WaitReadCloser{wait: done.New(), streamCtx: streamCtx, cancel: cancel}
+ 	go func() {
+ 		resp, err := c.client.Do(req)
+ 		if err != nil {
+-			if !uploadOnly { // stream-down is enough
++			if !uploadOnly && streamCtx.Err() == nil { // stream-down is enough
+ 				c.closed.Store(true)
+ 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
+ 			}
+@@ -100,87 +101,37 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
+ 
+ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
+ 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
+-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, nil)
++	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+ 	if err != nil {
++		buf.ReleaseMulti(payload)
+ 		return err
+ 	}
+-	c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
+-
+-	if c.httpVersion != "1.1" {
+-		resp, err := c.client.Do(req)
+-		if err != nil {
++	if err = c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload); err != nil {
++		return err
++	}
++	client, _ := ctx.Value(sessionPoolKey{}).(*http.Client)
++	if client == nil {
++		client = c.client
++	}
++	resp, err := client.Do(req)
++	if err != nil {
++		if ctx.Err() == nil {
+ 			c.closed.Store(true)
+-			return err
+ 		}
+-
+-		io.Copy(io.Discard, resp.Body)
+-		defer resp.Body.Close()
+-
+-		if resp.StatusCode != 200 {
+-			return errors.New("bad status code:", resp.Status)
+-		}
+-	} else {
+-		// stringify the entire HTTP/1.1 request so it can be
+-		// safely retried. if instead req.Write is called multiple
+-		// times, the body is already drained after the first
+-		// request
+-		requestBuff := new(bytes.Buffer)
+-		requestBuff.Grow(512 + int(req.ContentLength))
+-		common.Must(req.Write(requestBuff))
+-
+-		var uploadConn any
+-		var h1UploadConn *H1Conn
+-
+-		for {
+-			uploadConn = c.uploadRawPool.Get()
+-			newConnection := uploadConn == nil
+-			if newConnection {
+-				newConn, err := c.dialUploadConn(context.WithoutCancel(ctx))
+-				if err != nil {
+-					return err
+-				}
+-				h1UploadConn = NewH1Conn(newConn)
+-				uploadConn = h1UploadConn
+-			} else {
+-				h1UploadConn = uploadConn.(*H1Conn)
+-
+-				// TODO: Replace 0 here with a config value later
+-				// Or add some other condition for optimization purposes
+-				if h1UploadConn.UnreadedResponsesCount > 0 {
+-					resp, err := http.ReadResponse(h1UploadConn.RespBufReader, req)
+-					if err != nil {
+-						c.closed.Store(true)
+-						return fmt.Errorf("error while reading response: %s", err.Error())
+-					}
+-					io.Copy(io.Discard, resp.Body)
+-					defer resp.Body.Close()
+-					if resp.StatusCode != 200 {
+-						return fmt.Errorf("got non-200 error response code: %d", resp.StatusCode)
+-					}
+-				}
+-			}
+-
+-			_, err := h1UploadConn.Write(requestBuff.Bytes())
+-			// if the write failed, we try another connection from
+-			// the pool, until the write on a new connection fails.
+-			// failed writes to a pooled connection are normal when
+-			// the connection has been closed in the meantime.
+-			if err == nil {
+-				break
+-			} else if newConnection {
+-				return err
+-			}
+-		}
+-
+-		c.uploadRawPool.Put(uploadConn)
++		return err
+ 	}
+-
+-	return nil
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return errors.New("bad status code:", resp.Status)
++	}
++	_, err = io.Copy(io.Discard, resp.Body)
++	return err
+ }
+ 
+ // HTTP/1.1 and HTTP/2 will close itself, we only handle HTTP/3 here
+ func (c *DefaultDialerClient) Close() error {
+ 	transport := c.client.Transport
++
+ 	if h3Transport, ok := transport.(*http3.Transport); ok {
+ 		h3Transport.Close()
+ 	}
+@@ -188,8 +139,10 @@ func (c *DefaultDialerClient) Close() error {
+ }
+ 
+ type WaitReadCloser struct {
+-	wait   *done.Instance
+-	reader atomic.Pointer[io.ReadCloser]
++	streamCtx context.Context
++	cancel    context.CancelFunc
++	wait      *done.Instance
++	reader    atomic.Pointer[io.ReadCloser]
+ }
+ 
+ func (w *WaitReadCloser) Set(rc io.ReadCloser) {
+@@ -214,6 +167,9 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
+ }
+ 
+ func (w *WaitReadCloser) Close() error {
++	if w.cancel != nil {
++		w.cancel()
++	}
+ 	w.wait.Close()
+ 	if p := w.reader.Swap(nil); p != nil {
+ 		return (*p).Close()
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+index 666622f..49e0039 100644
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -281,11 +281,14 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
+ 		client: &http.Client{
+ 			Transport: transport,
+ 		},
+-		httpVersion:    httpVersion,
+-		uploadRawPool:  &sync.Pool{},
+-		dialUploadConn: dialContext,
+ 	}
+-
++	// Для загрузки по HTTP/1.1 повторно используем соединение только после ответа.
++	if httpVersion == "1.1" {
++		t := transport.(*http.Transport).Clone()
++		t.DisableKeepAlives = false
++		t.MaxIdleConnsPerHost = maxInFlight
++		client.uploadTransport = t
++	}
+ 	return client
+ }
+ 
+@@ -472,6 +475,29 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 		maxUploadSize,
+ 	}
+ 
++	sendCtx, cancelUploads := context.WithCancel(context.WithoutCancel(ctx))
++	window := newAdaptiveWindow(transportConfiguration.GetNormalizedScMaxBufferedPosts())
++	// HTTP/1.1: отмена записи закрывает сокет. Не отдаём этот пул другой сессии.
++	var pool *http.Transport
++	if dc, ok := httpClient.(*DefaultDialerClient); ok && dc.uploadTransport != nil {
++		pool = dc.uploadTransport.Clone()
++		sendCtx = context.WithValue(sendCtx, sessionPoolKey{}, &http.Client{Transport: pool})
++	}
++	stop := sync.OnceFunc(func() {
++		window.stop()
++		cancelUploads()
++		uploadPipeReader.Interrupt()
++		if pool != nil {
++			pool.CloseIdleConnections()
++		}
++	})
++	finish := conn.onClose
++	conn.onClose = func() { stop(); finish() }
++	if download, ok := conn.reader.(*WaitReadCloser); ok && download.streamCtx != nil {
++		// Отказ GET останавливает отправку, даже когда приложение пока только пишет.
++		context.AfterFunc(download.streamCtx, stop)
++	}
++	conn.reader = &uploadLifetime{ReadCloser: conn.reader, stop: stop}
+ 	go func() {
+ 		var seq int64
+ 		var lastWrite time.Time
+@@ -487,29 +513,47 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 				break
+ 			}
+ 
+-			doSplit := atomic.Bool{}
+-			for doSplit.Store(true); doSplit.Load(); {
++			for !remainder.IsEmpty() {
++				if window.acquire(sendCtx, seq) != nil {
++					buf.ReleaseMulti(remainder)
++					return
++				}
+ 				var chunk buf.MultiBuffer
+ 				remainder, chunk = buf.SplitSize(remainder, maxUploadSize)
+ 				if chunk.IsEmpty() {
++					window.release(seq, 0, nil)
+ 					break
+ 				}
+ 
+ 				wroteRequest := done.New()
+ 
+-				ctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
++				packetCtx := httptrace.WithClientTrace(sendCtx, &httptrace.ClientTrace{
+ 					WroteRequest: func(httptrace.WroteRequestInfo) {
+ 						wroteRequest.Close()
+ 					},
+ 				})
+ 
+-				seqStr := strconv.FormatInt(seq, 10)
++				packetSeq := seq
++				seqStr := strconv.FormatInt(packetSeq, 10)
+ 				seq += 1
+ 
+ 				if scMinPostsIntervalMs.From > 0 {
+-					time.Sleep(time.Duration(scMinPostsIntervalMs.rand())*time.Millisecond - time.Since(lastWrite))
++					delay := time.Duration(scMinPostsIntervalMs.rand())*time.Millisecond - time.Since(lastWrite)
++					if delay > 0 {
++						select {
++						case <-time.After(delay):
++						case <-sendCtx.Done():
++						}
++					}
++
+ 				}
+ 
++				if sendCtx.Err() != nil {
++					window.release(packetSeq, 0, sendCtx.Err())
++					buf.ReleaseMulti(chunk)
++					buf.ReleaseMulti(remainder)
++					return
++				}
+ 				lastWrite = time.Now()
+ 
+ 				if dynamicXmuxClient != nil && (dynamicXmuxClient.LeftRequests.Add(-1) <= 0 ||
+@@ -518,23 +562,24 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
+ 				}
+ 
+ 				go func(hClient DialerClient) {
+-					err := hClient.PostPacket(
+-						ctx,
+-						requestURL.String(),
+-						sessionId,
+-						seqStr,
+-						chunk,
+-					)
++					started := time.Now()
++					err := hClient.PostPacket(packetCtx, requestURL.String(), sessionId, seqStr, chunk)
++					window.release(packetSeq, time.Since(started), err)
+ 					wroteRequest.Close()
+-					if err != nil {
+-						errors.LogInfoInner(ctx, err, "failed to send upload")
+-						uploadPipeReader.Interrupt()
+-						doSplit.Store(false)
++					if err != nil && sendCtx.Err() == nil {
++						stop()
++						_ = conn.reader.Close()
++						errors.LogInfoInner(packetCtx, err, "failed to send upload")
+ 					}
+ 				}(dynamicHTTPClient)
+ 
+ 				if _, ok := dynamicHTTPClient.(*DefaultDialerClient); ok {
+-					<-wroteRequest.Wait()
++					select {
++					case <-wroteRequest.Wait():
++					case <-sendCtx.Done():
++						buf.ReleaseMulti(remainder)
++						return
++					}
+ 				}
+ 			}
+ 		}
+diff --git a/transport/internet/splithttp/hub.go b/transport/internet/splithttp/hub.go
+index 77036db..e9d2391 100644
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -42,6 +42,7 @@ type requestHandler struct {
+ 	ln             *Listener
+ 	sessionMu      *sync.Mutex
+ 	sessions       sync.Map
++	retired        retiredIDs
+ 	localAddr      net.Addr
+ 	socketSettings *internet.SocketConfig
+ }
+@@ -54,6 +55,9 @@ type httpSession struct {
+ }
+ 
+ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
++	return h.sessionFor(sessionId, &icstats.Routes[0])
++}
++func (h *requestHandler) sessionFor(sessionId string, route *icstats.Route) *httpSession {
+ 	// fast path
+ 	currentSessionAny, ok := h.sessions.Load(sessionId)
+ 	if ok {
+@@ -69,16 +73,22 @@ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+ 		return currentSessionAny.(*httpSession)
+ 	}
+ 
++	if h.retired.contains(sessionId, time.Now()) {
++		route.Late.Add(1)
++		return nil
++	}
+ 	s := &httpSession{
+ 		uploadQueue: NewUploadQueue(h.ln.config.GetNormalizedScMaxBufferedPosts()),
+ 	}
+ 
++	s.uploadQueue.route = route
++	route.Active.Add(1)
+ 	// Таймер и GET конкурируют за право завершить ожидание первой привязки.
+ 	s.reap = time.AfterFunc(30*time.Second, func() {
+ 		h.sessionMu.Lock()
+ 		expired := s.isGETBound.CompareAndSwap(false, true)
+ 		if expired {
+-			h.sessions.CompareAndDelete(sessionId, s)
++			h.retireLocked(sessionId, s)
+ 		}
+ 		h.sessionMu.Unlock()
+ 		if expired {
+@@ -90,6 +100,7 @@ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
+ }
+ 
+ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
++	route := requestRoute(request)
+ 	if len(h.host) > 0 && !internet.IsValidHTTPHost(request.Host, h.host) {
+ 		errors.LogInfo(context.Background(), "failed to validate host, request:", request.Host, ", config:", h.host)
+ 		writer.WriteHeader(http.StatusNotFound)
+@@ -142,6 +153,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 	if !h.config.IsPaddingValid(paddingValue, validRange.From, validRange.To, PaddingMethod(h.config.XPaddingMethod)) {
+ 		errors.LogInfo(context.Background(), "invalid padding ("+paddingPlacement+") length:", int32(len(paddingValue)))
++		route.Invalid.Add(1)
+ 		writer.WriteHeader(http.StatusBadRequest)
+ 		return
+ 	}
+@@ -151,6 +163,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 	if sessionId == "" && h.config.Mode != "" && h.config.Mode != "auto" && h.config.Mode != "stream-one" && h.config.Mode != "stream-up" {
+ 		errors.LogInfo(context.Background(), "stream-one mode is not allowed")
++		route.Invalid.Add(1)
+ 		writer.WriteHeader(http.StatusBadRequest)
+ 		return
+ 	}
+@@ -177,8 +190,13 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 	remoteAddr = http_proto.ApplyTrustedXForwardedFor(request.Header, trustedXFF, remoteAddr)
+ 
+ 	var currentSession *httpSession
+-	if sessionId != "" {
+-		currentSession = h.upsertSession(sessionId)
++	openSession := func() bool {
++		currentSession = h.sessionFor(sessionId, route)
++		if currentSession == nil {
++			writer.WriteHeader(http.StatusGone)
++			return false
++		}
++		return true
+ 	}
+ 	scMaxEachPostBytes := int(h.ln.config.GetNormalizedScMaxEachPostBytes().To)
+ 	isUplinkRequest := false
+@@ -196,20 +214,24 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 		if seqStr == "" {
+ 			if h.config.Mode != "" && h.config.Mode != "auto" && h.config.Mode != "stream-up" {
+ 				errors.LogInfo(context.Background(), "stream-up mode is not allowed")
++				route.Invalid.Add(1)
+ 				writer.WriteHeader(http.StatusBadRequest)
+ 				return
+ 			}
++			if !openSession() {
++				return
++			}
+ 			httpSC := &httpServerConn{
+ 				Instance:       done.New(),
+ 				Reader:         request.Body,
+-				ResponseWriter: writer,
++				ResponseWriter: writer, route: route,
+ 			}
+ 			err = currentSession.uploadQueue.pushContext(request.Context(), Packet{
+ 				Reader: httpSC,
+ 			})
+ 			if err != nil {
+ 				errors.LogInfoInner(context.Background(), err, "failed to upload (PushReader)")
+-				writer.WriteHeader(http.StatusConflict)
++				writer.WriteHeader(uploadStatus(err))
+ 			} else {
+ 				writer.Header().Set("X-Accel-Buffering", "no")
+ 				writer.Header().Set("Cache-Control", "no-store")
+@@ -238,6 +260,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 		if h.config.Mode != "" && h.config.Mode != "auto" && h.config.Mode != "packet-up" {
+ 			errors.LogInfo(context.Background(), "packet-up mode is not allowed")
++			route.Invalid.Add(1)
+ 			writer.WriteHeader(http.StatusBadRequest)
+ 			return
+ 		}
+@@ -257,6 +280,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			headerPayload, err = base64.RawURLEncoding.DecodeString(headerPayloadEncoded)
+ 			if err != nil {
+ 				errors.LogInfo(context.Background(), "Invalid base64 in header's payload: ", err.Error())
++				route.Invalid.Add(1)
+ 				writer.WriteHeader(http.StatusBadRequest)
+ 				return
+ 			}
+@@ -277,6 +301,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			cookiePayload, err = base64.RawURLEncoding.DecodeString(cookiePayloadEncoded)
+ 			if err != nil {
+ 				errors.LogInfo(context.Background(), "Invalid base64 in cookies' payload: ", err.Error())
++				route.Invalid.Add(1)
+ 				writer.WriteHeader(http.StatusBadRequest)
+ 				return
+ 			}
+@@ -287,6 +312,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			var readErr error
+ 			if request.ContentLength > int64(scMaxEachPostBytes) {
+ 				errors.LogInfo(context.Background(), "Too large upload. scMaxEachPostBytes is set to ", scMaxEachPostBytes, "but request size exceed it. Adjust scMaxEachPostBytes on the server to be at least as large as client.")
++				route.Invalid.Add(1)
+ 				writer.WriteHeader(http.StatusRequestEntityTooLarge)
+ 				return
+ 			}
+@@ -298,6 +324,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 			}
+ 			if readErr != nil {
+ 				errors.LogInfoInner(context.Background(), readErr, "failed to read body payload")
++				route.Invalid.Add(1)
+ 				writer.WriteHeader(http.StatusBadRequest)
+ 				return
+ 			}
+@@ -317,6 +344,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ 		if len(payload) > scMaxEachPostBytes {
+ 			errors.LogInfo(context.Background(), "Too large upload. scMaxEachPostBytes is set to ", scMaxEachPostBytes, "but request size exceed it. Adjust scMaxEachPostBytes on the server to be at least as large as client.")
++			route.Invalid.Add(1)
+ 			writer.WriteHeader(http.StatusRequestEntityTooLarge)
+ 			return
+ 		}
+@@ -324,21 +352,31 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 		seq, err := strconv.ParseUint(seqStr, 10, 64)
+ 		if err != nil {
+ 			errors.LogInfoInner(context.Background(), err, "failed to upload (ParseUint)")
+-			writer.WriteHeader(http.StatusInternalServerError)
++			route.Invalid.Add(1)
++			writer.WriteHeader(http.StatusBadRequest)
+ 			return
+ 		}
+ 
++		if !openSession() {
++			return
++		}
+ 		err = currentSession.uploadQueue.pushContext(request.Context(), Packet{
+ 			Payload: payload,
+ 			Seq:     seq,
+ 		})
+ 		if err != nil {
++			if currentSession.uploadQueue.closed.Done() && currentSession.isGETBound.CompareAndSwap(false, true) {
++				if currentSession.reap != nil {
++					currentSession.reap.Stop()
++				}
++				h.retire(sessionId, currentSession)
++			}
+ 			if request.Context().Err() != nil {
+ 				writer.WriteHeader(http.StatusRequestTimeout)
+ 				return
+ 			}
+ 			errors.LogInfoInner(context.Background(), err, "failed to upload (PushPayload)")
+-			writer.WriteHeader(http.StatusInternalServerError)
++			writer.WriteHeader(uploadStatus(err))
+ 			return
+ 		}
+ 
+@@ -350,8 +388,16 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 		writer.WriteHeader(http.StatusOK)
+ 	} else if request.Method == "GET" || sessionId == "" { // stream-down, stream-one
+ 		if sessionId != "" {
++			if !openSession() {
++				return
++			}
+ 			if !currentSession.isGETBound.CompareAndSwap(false, true) {
++				if currentSession.uploadQueue.closed.Done() {
++					writer.WriteHeader(http.StatusGone)
++					return
++				}
+ 				errors.LogInfo(context.Background(), "duplicate GET request on session")
++				route.Duplicate.Add(1)
+ 				writer.WriteHeader(http.StatusForbidden)
+ 				return
+ 			}
+@@ -362,7 +408,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 				currentSession.reap.Stop()
+ 			}
+ 
+-			defer h.sessions.CompareAndDelete(sessionId, currentSession)
++			defer h.retire(sessionId, currentSession)
+ 			if currentSession.uploadQueue.closed.Done() {
+ 				writer.WriteHeader(http.StatusGone)
+ 				return
+@@ -387,7 +433,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 		httpSC := &httpServerConn{
+ 			Instance:       done.New(),
+ 			Reader:         request.Body,
+-			ResponseWriter: writer,
++			ResponseWriter: writer, route: route,
+ 		}
+ 		localAddr := h.localAddr
+ 		if la, ok := request.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+@@ -424,6 +470,7 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
+ 
+ type httpServerConn struct {
+ 	sync.Mutex
++	route     *icstats.Route
+ 	writing   atomic.Bool
+ 	closeOnce sync.Once
+ 	closeErr  error
+@@ -441,6 +488,9 @@ func (c *httpServerConn) Write(b []byte) (int, error) {
+ 		return 0, io.ErrClosedPipe
+ 	}
+ 	n, err := c.ResponseWriter.Write(b)
++	if c.route != nil {
++		c.route.Download.Add(int64(n))
++	}
+ 	if err == nil {
+ 		c.ResponseWriter.(http.Flusher).Flush()
+ 	}
+diff --git a/transport/internet/splithttp/lifecycle.go b/transport/internet/splithttp/lifecycle.go
+new file mode 100644
+index 0000000..a15008e
+--- /dev/null
++++ b/transport/internet/splithttp/lifecycle.go
+@@ -0,0 +1,89 @@
++package splithttp
++
++import (
++	"crypto/sha256"
++	"github.com/xtls/xray-core/common/icstats"
++	"net/http"
++	"net/netip"
++	"os"
++	"time"
++)
++
++// Метка допустима только от локального прокси, который сам перезаписывает заголовок.
++var trustLocalRoute = os.Getenv("XRAY_XHTTP_LOCAL_ROUTE") == "1"
++
++func requestRoute(r *http.Request) *icstats.Route {
++	return selectRoute(r, trustLocalRoute)
++}
++func selectRoute(r *http.Request, trusted bool) *icstats.Route {
++	if trusted {
++		if a, err := netip.ParseAddrPort(r.RemoteAddr); err == nil && a.Addr().Unmap().IsLoopback() {
++			switch r.Header.Get("X-Xhttp-Route") {
++			case "a":
++				return &icstats.Routes[1]
++			case "b":
++				return &icstats.Routes[2]
++			}
++		}
++	}
++	return &icstats.Routes[0]
++}
++
++const retiredLimit = 32768
++const retiredTTL = 30 * time.Second
++
++type retiredEntry struct {
++	key   [32]byte
++	until time.Time
++}
++type retiredIDs struct {
++	entries map[[32]byte]time.Time
++	ring    []retiredEntry
++	next    int
++}
++
++// Все операции выполняются под sessionMu. Размер ключа не зависит от длины входного ID.
++func (r *retiredIDs) remember(id string, now time.Time) {
++	if r.entries == nil {
++		r.entries = make(map[[32]byte]time.Time)
++	}
++	e := retiredEntry{sha256.Sum256([]byte(id)), now.Add(retiredTTL)}
++	if len(r.ring) < retiredLimit {
++		r.ring = append(r.ring, e)
++	} else {
++		old := r.ring[r.next]
++		if r.entries[old.key] == old.until {
++			delete(r.entries, old.key)
++		}
++		r.ring[r.next] = e
++		r.next = (r.next + 1) % retiredLimit
++	}
++	r.entries[e.key] = e.until
++}
++func (r *retiredIDs) contains(id string, now time.Time) bool {
++	return r.entries != nil && now.Before(r.entries[sha256.Sum256([]byte(id))])
++}
++func (h *requestHandler) retireLocked(id string, s *httpSession) {
++	if h.sessions.CompareAndDelete(id, s) {
++		h.retired.remember(id, time.Now())
++		s.uploadQueue.route.Active.Add(-1)
++	}
++}
++func (h *requestHandler) retire(id string, s *httpSession) {
++	h.sessionMu.Lock()
++	h.retireLocked(id, s)
++	h.sessionMu.Unlock()
++}
++
++func uploadStatus(err error) int {
++	switch err {
++	case errQueueClosed:
++		return http.StatusGone
++	case errModeConflict:
++		return http.StatusConflict
++	case errQueueBusy:
++		return http.StatusTooManyRequests
++	default:
++		return http.StatusInternalServerError
++	}
++}
+diff --git a/transport/internet/splithttp/lifecycle_test.go b/transport/internet/splithttp/lifecycle_test.go
+new file mode 100644
+index 0000000..dea7911
+--- /dev/null
++++ b/transport/internet/splithttp/lifecycle_test.go
+@@ -0,0 +1,342 @@
++package splithttp
++
++import (
++	"context"
++	"fmt"
++	"github.com/xtls/xray-core/common/icstats"
++	"io"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++func test037Handler() *requestHandler {
++	c := &Config{Mode: "packet-up", UplinkHTTPMethod: "HEAD"}
++	return &requestHandler{config: c, path: "/", ln: &Listener{config: c}, sessionMu: &sync.Mutex{}}
++}
++func head037(h *requestHandler, id string) int {
++	r := httptest.NewRequest("HEAD", "/"+id+"?x_padding="+strings.Repeat("X", 200), strings.NewReader("a"))
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++	return w.Code
++}
++func TestXHTTPBoundRetired(t *testing.T) {
++	h := test037Handler()
++	if code := head037(h, "bad/x"); code != 400 {
++		t.Fatal(code)
++	}
++	if _, ok := h.sessions.Load("bad"); ok {
++		t.Fatal("ошибочный запрос создал очередь")
++	}
++	if code := head037(h, "late/0"); code != 200 {
++		t.Fatal(code)
++	}
++	s := h.upsertSession("late")
++	s.reap.Stop()
++	s.uploadQueue.bindGET()
++	s.uploadQueue.Close()
++	h.retire("late", s)
++	var wg sync.WaitGroup
++	for range 64 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for range 64 {
++				if code := head037(h, "late/88"); code != 410 {
++					t.Errorf("статус %d", code)
++					return
++				}
++			}
++		}()
++	}
++	wg.Wait()
++	if _, ok := h.sessions.Load("late"); ok {
++		t.Fatal("очередь воскресла")
++	}
++	now := time.Now()
++	var r retiredIDs
++	for i := range retiredLimit + 1 {
++		r.remember(fmt.Sprint(i), now)
++	}
++	if len(r.entries) != retiredLimit || r.contains("0", now) || !r.contains("1", now) || r.contains("1", now.Add(retiredTTL)) {
++		t.Fatal("границы кэша")
++	}
++}
++func TestXHTTPBoundWaiting(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		q := NewUploadQueue(1)
++		q.bindGET()
++		if err := q.Push(Packet{Seq: 0}); err != nil {
++			t.Fatal(err)
++		}
++		results := make(chan error, maxWaitingUploads)
++		for i := range maxWaitingUploads {
++			go func() { results <- q.Push(Packet{Seq: uint64(i + 1)}) }()
++		}
++		synctest.Wait()
++		if q.waiting != maxWaitingUploads {
++			t.Fatal(q.waiting)
++		}
++		if status := uploadStatus(q.Push(Packet{Seq: 999})); status != 429 {
++			t.Fatal(status)
++		}
++		for range maxWaitingUploads {
++			if status := uploadStatus(<-results); status != 410 {
++				t.Fatal(status)
++			}
++		}
++		if q.waiting != 0 {
++			t.Fatal("зависшие записи")
++		}
++	})
++}
++func TestXHTTPBoundOrigin(t *testing.T) {
++	r := httptest.NewRequest("GET", "/", nil)
++	r.Header.Set("X-Xhttp-Route", "a")
++	if selectRoute(r, true) != &icstats.Routes[0] {
++		t.Fatal("поддельный заголовок")
++	}
++	r.RemoteAddr = "127.0.0.1:1000"
++	if selectRoute(r, false) != &icstats.Routes[0] {
++		t.Fatal("доверие без настройки")
++	}
++	h := test037Handler()
++	for i, tag := range []string{"a", "b", "unknown"} {
++		r.Header.Set("X-Xhttp-Route", tag)
++		route := selectRoute(r, true)
++		if route != &icstats.Routes[(i+1)%3] {
++			t.Fatal(tag)
++		}
++		n := route.Active.Load()
++		up := route.Upload.Load()
++		bound := route.Bound.Load()
++		s := h.sessionFor(tag, route)
++		s.reap.Stop()
++		if err := s.uploadQueue.Push(Packet{Payload: []byte("test")}); err != nil {
++			t.Fatal(err)
++		}
++		s.uploadQueue.bindGET()
++		if route.Active.Load() != n+1 || route.Upload.Load() != up+4 || route.Bound.Load() != bound+1 {
++			t.Fatal("учёт", tag)
++		}
++		s.uploadQueue.Close()
++		h.retire(tag, s)
++		if route.Active.Load() != n {
++			t.Fatal("утечка", tag)
++		}
++	}
++}
++func TestXHTTPBoundWindow(t *testing.T) {
++	w := newAdaptiveWindow(64)
++	for range 4000 {
++		w.adjust(80 * time.Millisecond)
++	}
++	if w.limit != 48 {
++		t.Fatal(w.limit)
++	}
++	for range 48 {
++		w.adjust(time.Second)
++	}
++	if w.limit != 24 {
++		t.Fatal(w.limit)
++	}
++	for range 300 {
++		w.adjust(2 * time.Second)
++	}
++	if w.limit != 4 {
++		t.Fatal(w.limit)
++	}
++	for range 4000 {
++		w.adjust(80 * time.Millisecond)
++	}
++	if w.limit != 48 {
++		t.Fatal(w.limit)
++	}
++	synctest.Test(t, func(t *testing.T) {
++		w := newAdaptiveWindow(64)
++		for i := range 16 {
++			if err := w.acquire(t.Context(), int64(i)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		result := make(chan error, 128)
++		for range 128 {
++			go func() { result <- w.acquire(context.Background(), 16) }()
++		}
++		synctest.Wait()
++		if len(result) != 0 {
++			t.Fatal("превышено окно")
++		}
++		w.release(0, time.Second, io.ErrClosedPipe)
++		for range 128 {
++			if <-result != io.ErrClosedPipe {
++				t.Fatal("нет отмены")
++			}
++		}
++		for i := range 15 {
++			w.release(int64(i+1), time.Second, nil)
++		}
++		if w.active != 0 {
++			t.Fatal(w.active)
++		}
++	})
++}
++
++func TestXHTTPBoundMissingFirst(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		w := newAdaptiveWindow(64)
++		for i := range 16 {
++			if err := w.acquire(t.Context(), int64(i)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for i := 15; i > 0; i-- {
++			w.release(int64(i), time.Millisecond, nil)
++		}
++		next := make(chan error, 1)
++		go func() { next <- w.acquire(t.Context(), 16) }()
++		synctest.Wait()
++		if len(next) != 0 {
++			t.Fatal("окно перескочило через неподтверждённый пакет")
++		}
++		w.release(0, time.Millisecond, nil)
++		if err := <-next; err != nil {
++			t.Fatal(err)
++		}
++		w.release(16, time.Millisecond, nil)
++		if w.first != 17 {
++			t.Fatal(w.first)
++		}
++	})
++}
++
++func TestXHTTPBoundShrinkCancel(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		w := newAdaptiveWindow(64)
++		for i := range 16 {
++			if err := w.acquire(t.Context(), int64(i)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		for i := 15; i > 0; i-- {
++			w.release(int64(i), 2*time.Second, nil)
++		}
++		if w.limit != 8 || w.active != 1 {
++			t.Fatal(w.limit, w.active)
++		}
++		ctx, cancel := context.WithCancel(t.Context())
++		next := make(chan error, 1)
++		go func() { next <- w.acquire(ctx, 16) }()
++		synctest.Wait()
++		if len(next) != 0 {
++			t.Fatal("не дождался первого пакета")
++		}
++		cancel()
++		if err := <-next; err != context.Canceled {
++			t.Fatal(err)
++		}
++		w.release(0, time.Second, io.ErrClosedPipe)
++		if err := w.acquire(t.Context(), 16); err != io.ErrClosedPipe {
++			t.Fatal(err)
++		}
++	})
++}
++
++func TestXHTTPBoundSmallQueues(t *testing.T) {
++	for _, size := range []int{1, 2, 4, 8, 16, 30, 64, 128} {
++		w := newAdaptiveWindow(size)
++		for i := range 8192 {
++			if err := w.acquire(t.Context(), int64(i)); err != nil {
++				t.Fatal(err)
++			}
++			delay := time.Millisecond
++			if i%1024 < 256 {
++				delay = 2 * time.Second
++			}
++			w.release(int64(i), delay, nil)
++			if w.limit < 1 || w.limit > min(size, maxInFlight) {
++				t.Fatal(size, w.limit)
++			}
++		}
++	}
++}
++
++// Серии перестановок, дубликатов и задержек проверяем без зависимости от скорости машины.
++func TestXHTTPBoundReorderLoad(t *testing.T) {
++	if testing.Short() {
++		t.Skip("длинная серия")
++	}
++	const workers = 64
++	var wg sync.WaitGroup
++	for id := range workers {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for round := range 8 {
++				q := NewUploadQueue(64)
++				q.bindGET()
++				w := newAdaptiveWindow(64)
++				const packets = 1024
++				done := make(chan error, 1)
++				go func() {
++					var data [256]byte
++					for i := range packets {
++						if _, err := io.ReadFull(q, data[:]); err != nil {
++							done <- err
++							return
++						}
++						for j, v := range data {
++							if v != byte(i+j+id+round) {
++								done <- fmt.Errorf("пакет %d байт %d", i, j)
++								return
++							}
++						}
++					}
++					done <- nil
++				}()
++				for first := 0; first < packets; {
++					count := min(w.limit, packets-first)
++					for j := range count {
++						if err := w.acquire(t.Context(), int64(first+j)); err != nil {
++							t.Error(err)
++							return
++						}
++					}
++					for j := count - 1; j >= 0; j-- {
++						seq := first + j
++						data := make([]byte, 256)
++						for k := range data {
++							data[k] = byte(seq + k + id + round)
++						}
++						p := Packet{Seq: uint64(seq), Payload: data}
++						if err := q.Push(p); err != nil {
++							t.Error(err)
++							return
++						}
++						if seq%13 == 0 {
++							if err := q.Push(p); err != nil {
++								t.Error(err)
++								return
++							}
++						}
++						delay := 20 * time.Millisecond
++						if seq%256 < 4 {
++							delay = 2 * time.Second
++						}
++						w.release(int64(seq), delay, nil)
++					}
++					first += count
++				}
++				if err := <-done; err != nil {
++					t.Error(err)
++					return
++				}
++				q.Close()
++			}
++		}()
++	}
++	wg.Wait()
++}
+diff --git a/transport/internet/splithttp/load037_test.go b/transport/internet/splithttp/load037_test.go
+new file mode 100644
+index 0000000..23f0aee
+--- /dev/null
++++ b/transport/internet/splithttp/load037_test.go
+@@ -0,0 +1,114 @@
++package splithttp_test
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"github.com/xtls/xray-core/common/icstats"
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol/tls/cert"
++	"github.com/xtls/xray-core/testing/servers/tcp"
++	"github.com/xtls/xray-core/transport/internet"
++	. "github.com/xtls/xray-core/transport/internet/splithttp"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/internet/tls"
++	"io"
++	"os"
++	"sort"
++	"sync"
++	"testing"
++	"time"
++)
++
++// Только локальные сокеты. В каждой сессии проверяются все принятые байты.
++func TestXHTTPBoundLoad(t *testing.T) {
++	if os.Getenv("XRAY_LOAD_TEST") != "1" {
++		t.Skip("нагрузочный прогон включается отдельно")
++	}
++	for _, proto := range []string{"http1", "h2"} {
++		t.Run(proto, func(t *testing.T) {
++			const workers, rounds, size = 32, 8, 256 * 1024
++			r := &icstats.Routes[0]
++			defer func() {
++				t.Logf("overflow=%d busy=%d cancelled=%d conflict=%d late=%d invalid=%d closed=%d gap=%d recovered=%d", r.Overflow.Load(), r.Busy.Load(), r.Cancelled.Load(), r.Conflict.Load(), r.Late.Load(), r.Invalid.Load(), r.Closed.Load(), r.Gap.Load(), r.Recovered.Load())
++			}()
++			port := tcp.PickPort()
++			config := func() *internet.MemoryStreamConfig {
++				return &internet.MemoryStreamConfig{ProtocolName: "splithttp", ProtocolSettings: &Config{Path: "/test", Mode: "packet-up", UplinkHTTPMethod: "HEAD", SessionIDPlacement: "cookie", SessionIDKey: "sid", SeqPlacement: "cookie", SeqKey: "seq", UplinkDataPlacement: "header", UplinkDataKey: "X-Data", ScMaxEachPostBytes: &RangeConfig{From: 2048, To: 2048}, ScMinPostsIntervalMs: &RangeConfig{From: 1, To: 1}}}
++			}
++			server, client := config(), config()
++			if proto == "h2" {
++				ct, hash := cert.MustGenerate(nil, cert.CommonName("localhost"))
++				server.SecurityType = "tls"
++				server.SecuritySettings = &tls.Config{Certificate: []*tls.Certificate{tls.ParseCertificate(ct)}, NextProtocol: []string{"h2"}}
++				client.SecurityType = "tls"
++				client.SecuritySettings = &tls.Config{PinnedPeerCertSha256: [][]byte{hash[:]}, NextProtocol: []string{"h2"}}
++			}
++			l, err := ListenXH(context.Background(), net.LocalHostIP, port, server, func(c stat.Connection) {
++				go func() {
++					defer c.Close()
++					data := make([]byte, size)
++					if _, err := io.ReadFull(c, data); err == nil {
++						_, _ = c.Write(data)
++					}
++				}()
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer l.Close()
++			run := func(id int) error {
++				c, e := Dial(context.Background(), net.TCPDestination(net.DomainAddress("localhost"), port), client)
++				if e != nil {
++					return e
++				}
++				defer c.Close()
++				timer := time.AfterFunc(30*time.Second, func() { c.Close() })
++				defer timer.Stop()
++				data := make([]byte, size)
++				for i := range data {
++					data[i] = byte(id + i*31 + i/2048)
++				}
++				if n, e := c.Write(data); e != nil || n != size {
++					return fmt.Errorf("запись %d: %v", n, e)
++				}
++				got := make([]byte, size)
++				if n, e := io.ReadFull(c, got); e != nil {
++					return fmt.Errorf("чтение %d: %v", n, e)
++				}
++				if !bytes.Equal(data, got) {
++					return fmt.Errorf("нарушен порядок данных")
++				}
++				return nil
++			}
++			if e := run(-1); e != nil {
++				t.Fatal(e)
++			}
++			started := time.Now()
++			var wg sync.WaitGroup
++			times := make([]time.Duration, workers*rounds)
++			for i := range workers {
++				wg.Add(1)
++				go func() {
++					defer wg.Done()
++					for j := range rounds {
++						id := i*rounds + j
++						t0 := time.Now()
++						if e := run(id); e != nil {
++							t.Errorf("сессия %d: %v", id, e)
++							return
++						}
++						times[id] = time.Since(t0)
++					}
++				}()
++			}
++			wg.Wait()
++			if t.Failed() {
++				return
++			}
++			elapsed := time.Since(started)
++			sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
++			t.Logf("sessions=%d bytes_each_way=%d duration=%v p50=%v p95=%v p99=%v", len(times), len(times)*size, elapsed, times[len(times)/2], times[len(times)*95/100], times[len(times)*99/100])
++		})
++	}
++}
+diff --git a/transport/internet/splithttp/upload_queue.go b/transport/internet/splithttp/upload_queue.go
+index 70e9fbb..315e583 100644
+--- a/transport/internet/splithttp/upload_queue.go
++++ b/transport/internet/splithttp/upload_queue.go
+@@ -22,7 +22,15 @@ type Packet struct {
+ 	Seq     uint64
+ }
+ 
++const maxWaitingUploads = 64
++
++var errQueueClosed = errors.New("packet queue closed")
++var errQueueBusy = errors.New("upload wait limit")
++var errModeConflict = errors.New("h.reader already exists")
++
+ type uploadQueue struct {
++	route         *icstats.Route
++	waiting       int
+ 	reader        atomic.Pointer[httpServerConn]
+ 	pushedPackets chan Packet
+ 	heap          uploadHeap
+@@ -43,7 +51,7 @@ func NewUploadQueue(maxPackets int) *uploadQueue {
+ 	if maxPackets < 1 {
+ 		maxPackets = 1
+ 	}
+-	return &uploadQueue{accepted: make(map[uint64]struct{}),
++	return &uploadQueue{route: &icstats.Routes[0], accepted: make(map[uint64]struct{}),
+ 		pushedPackets: make(chan Packet, maxPackets),
+ 		heap:          uploadHeap{},
+ 		nextSeq:       0,
+@@ -59,8 +67,11 @@ func (h *uploadQueue) bindGET() {
+ 		return
+ 	}
+ 	h.getBound = true
++	h.route.Bound.Add(1)
+ 	if !h.firstUpload.IsZero() {
+ 		ns := time.Since(h.firstUpload).Nanoseconds()
++		h.route.DelayCount.Add(1)
++		h.route.DelayNS.Add(ns)
+ 		icstats.BoundLate.Add(1)
+ 		icstats.BindSum.Add(ns)
+ 		icstats.RaisePeak(&icstats.BindTime, ns)
+@@ -81,17 +92,21 @@ func (h *uploadQueue) pushContext(ctx context.Context, p Packet) error {
+ 		if h.closed.Done() {
+ 			h.mu.Unlock()
+ 			if waited {
++				h.route.WaitClosed.Add(1)
+ 				icstats.UploadClosedWaiting.Add(1)
+ 			}
+-			return errors.New("packet queue closed")
++			h.route.Closed.Add(1)
++			return errQueueClosed
+ 		}
+ 		if !h.getBound && h.firstUpload.IsZero() {
+ 			h.firstUpload = time.Now()
++			h.route.BeforeGET.Add(1)
+ 			icstats.BeforeGET.Add(1)
+ 		}
+ 		if h.reader.Load() != nil || (p.Reader != nil && len(h.accepted) > 0) {
+ 			h.mu.Unlock()
+-			return errors.New("h.reader already exists")
++			h.route.Conflict.Add(1)
++			return errModeConflict
+ 		}
+ 		if p.Reader == nil {
+ 			if _, seen := h.accepted[p.Seq]; seen || p.Seq < h.nextSeq {
+@@ -102,6 +117,7 @@ func (h *uploadQueue) pushContext(ctx context.Context, p Packet) error {
+ 		}
+ 		if err := ctx.Err(); err != nil {
+ 			// Непринятый номер оставил бы разрыв. Завершаем только эту сессию.
++			h.route.Cancelled.Add(1)
+ 			icstats.CloseCancelled.Add(1)
+ 			h.closed.Close()
+ 			h.mu.Unlock()
+@@ -116,6 +132,7 @@ func (h *uploadQueue) pushContext(ctx context.Context, p Packet) error {
+ 			if p.Reader != nil {
+ 				h.reader.Store(p.Reader)
+ 			} else {
++				h.route.Upload.Add(int64(len(p.Payload)))
+ 				h.accepted[p.Seq] = struct{}{}
+ 			}
+ 			depth := len(h.pushedPackets)
+@@ -128,6 +145,17 @@ func (h *uploadQueue) pushContext(ctx context.Context, p Packet) error {
+ 		default:
+ 		}
+ 		if !waited {
++			if h.waiting >= maxWaitingUploads {
++				h.route.Busy.Add(1)
++				// Отказ в приёме оставит разрыв. Завершаем очередь и освобождаем ожидающих.
++				h.route.Cancelled.Add(1)
++				icstats.CloseCancelled.Add(1)
++				h.closed.Close()
++				h.mu.Unlock()
++				return errQueueBusy
++			}
++			h.waiting++
++			defer func() { h.mu.Lock(); h.waiting--; h.mu.Unlock() }()
+ 			icstats.UploadFull.Add(1)
+ 			waited = true
+ 		}
+@@ -160,6 +188,14 @@ func (h *uploadQueue) Close() error {
+ func (h *uploadQueue) closeWith(reason *atomic.Int64) error {
+ 	h.mu.Lock()
+ 	if !h.closed.Done() {
++		switch reason {
++		case &icstats.CloseNormal:
++			h.route.Normal.Add(1)
++		case &icstats.CloseExpired:
++			h.route.Expired.Add(1)
++		case &icstats.CloseOverflow:
++			h.route.Overflow.Add(1)
++		}
+ 		reason.Add(1)
+ 		h.closed.Close()
+ 	}
+@@ -208,6 +244,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 
+ 		if packet.Seq == h.nextSeq {
+ 			if !gap.IsZero() {
++				h.route.Recovered.Add(1)
+ 				icstats.GapRecovered.Add(1)
+ 			}
+ 			n = copy(b, packet.Payload)
+@@ -225,6 +262,7 @@ func (h *uploadQueue) Read(b []byte) (int, error) {
+ 		if packet.Seq > h.nextSeq {
+ 			if gap.IsZero() {
+ 				gap = time.Now()
++				h.route.Gap.Add(1)
+ 				icstats.GapCount.Add(1)
+ 				width := min(packet.Seq-h.nextSeq, uint64(1<<63-1))
+ 				icstats.RaisePeak(&icstats.GapWidth, int64(width))
+diff --git a/transport/internet/splithttp/upload_regression_test.go b/transport/internet/splithttp/upload_regression_test.go
+index 4ea5ea4..ad3cbe2 100644
+--- a/transport/internet/splithttp/upload_regression_test.go
++++ b/transport/internet/splithttp/upload_regression_test.go
+@@ -168,9 +168,14 @@ func TestXHTTPBoundExpiry(t *testing.T) {
+ 		s := h.upsertSession("unused")
+ 		time.Sleep(31 * time.Second)
+ 		synctest.Wait()
+-		if !s.uploadQueue.closed.Done() || s == h.upsertSession("unused") {
++		if !s.uploadQueue.closed.Done() || h.upsertSession("unused") != nil {
+ 			t.Fatal("не удалена сессия")
+ 		}
+-		h.upsertSession("unused").reap.Stop()
++		time.Sleep(retiredTTL)
++		fresh := h.upsertSession("unused")
++		if fresh == nil || fresh == s {
++			t.Fatal("ID не освободился")
++		}
++		fresh.reap.Stop()
+ 	})
+ }
+diff --git a/transport/internet/splithttp/window.go b/transport/internet/splithttp/window.go
+new file mode 100644
+index 0000000..40ee263
+--- /dev/null
++++ b/transport/internet/splithttp/window.go
+@@ -0,0 +1,126 @@
++package splithttp
++
++import (
++	"context"
++	"io"
++	"sync"
++	"time"
++)
++
++type uploadLifetime struct {
++	io.ReadCloser
++	stop func()
++}
++
++func (u *uploadLifetime) Read(b []byte) (int, error) {
++	n, err := u.ReadCloser.Read(b)
++	if err != nil {
++		u.stop()
++	}
++	return n, err
++}
++
++type adaptiveWindow struct {
++	mu sync.Mutex
++	// Поздние подтверждения не должны сдвигать окно через пропущенный номер.
++	first                                        int64
++	acked                                        [maxInFlight]bool
++	limit, good, slow, cooldown, active, ceiling int
++	base                                         time.Duration
++	stopped                                      bool
++	wake                                         chan struct{}
++}
++
++func newAdaptiveWindow(capacity int) *adaptiveWindow {
++	ceiling := min(maxInFlight, max(1, capacity))
++	return &adaptiveWindow{limit: min(16, ceiling), ceiling: ceiling}
++}
++func (w *adaptiveWindow) notify() {
++	if w.wake != nil {
++		close(w.wake)
++		w.wake = nil
++	}
++}
++func (w *adaptiveWindow) stop() {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.stopped = true
++	w.notify()
++}
++func (w *adaptiveWindow) acquire(ctx context.Context, seq int64) error {
++	for {
++		w.mu.Lock()
++		if w.stopped {
++			w.mu.Unlock()
++			return io.ErrClosedPipe
++		}
++		if err := ctx.Err(); err != nil {
++			w.mu.Unlock()
++			return err
++		}
++		if w.active < w.limit && seq-w.first < int64(w.limit) {
++			w.active++
++			w.mu.Unlock()
++			return nil
++		}
++		if w.wake == nil {
++			w.wake = make(chan struct{})
++		}
++		ch := w.wake
++		w.mu.Unlock()
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-ch:
++		}
++	}
++}
++func (w *adaptiveWindow) release(seq int64, rtt time.Duration, err error) {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	w.active--
++	if err != nil {
++		w.stopped = true
++	} else if !w.stopped {
++		w.acked[seq%maxInFlight] = true
++		for w.acked[w.first%maxInFlight] {
++			w.acked[w.first%maxInFlight] = false
++			w.first++
++		}
++		if rtt > 0 {
++			w.adjust(rtt)
++		}
++	}
++	if w.stopped || w.active < w.limit {
++		w.notify()
++	}
++}
++
++const maxInFlight = 48
++
++func (w *adaptiveWindow) adjust(rtt time.Duration) {
++	minLimit, maxLimit := min(4, w.ceiling), w.ceiling
++	const absSlow = 1500 * time.Millisecond
++
++	if rtt > 0 && (w.base == 0 || rtt < w.base) { // обновляем базовый RTT
++		w.base = rtt
++	}
++	if w.cooldown > 0 { // защита от повторного деления одной пачкой
++		w.cooldown--
++		return
++	}
++	// перегрузка: рост RTT к базе или абсолютный порог
++	if (w.base > 0 && rtt > w.base*2+50*time.Millisecond) || rtt >= absSlow {
++		w.good = 0
++		if w.slow++; w.slow >= 2 { // мультипликативное уменьшение
++			w.slow, w.cooldown = 0, w.limit
++			w.limit = max(minLimit, w.limit/2)
++		}
++		return
++	}
++	w.slow = 0
++	if w.good++; w.good >= w.limit { // аддитивный рост после полного окна
++		w.limit = min(maxLimit, w.limit+1)
++		w.good = 0
++	}
++}
