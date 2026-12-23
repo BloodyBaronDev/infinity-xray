@@ -52,6 +52,8 @@ Replaces the Xray inside [Remnawave Node](https://github.com/remnawave/node) wit
 0.3.0 on a production node behind a CDN: "free" at 5 Mbit/s measured 4.8–4.9, regular at 13 Mbit/s measured 12.4–12.6, "unlimited" reached 72 Mbit/s over 3 streams; removing a key from the list restored the 13 Mbit/s limit.
 Small samples, partly on earlier builds. Details and caveats: [TEST_RESULTS.md](TEST_RESULTS.md) (in Russian) and [reports](reports/).
 
+[0.3.8](https://github.com/BloodyBaronDev/infinity-xray/releases/tag/v0.3.8) · [Нагрузочные тесты](reports/0.3.8-local.md) · [Замеры и выводы](reports/0.3.8-field.md)
+
 ## Версия 0.3.4
 
 [Бинарники Linux и Windows amd64 и контрольные суммы](https://github.com/BloodyBaronDev/infinity-xray/releases/tag/v0.3.4) · [Результаты испытаний](https://github.com/BloodyBaronDev/infinity-xray/blob/v0.3.4/reports/0.3.4-local.md)

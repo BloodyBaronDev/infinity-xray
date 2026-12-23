@@ -57,6 +57,8 @@
 
 Замеры сделаны на небольших выборках и частично на более ранних сборках. Стенды и оговорки: **[TEST_RESULTS.md](TEST_RESULTS.md)** и [отчёты](reports/).
 
+[0.3.8](https://github.com/BloodyBaronDev/infinity-xray/releases/tag/v0.3.8) · [Нагрузочные тесты](reports/0.3.8-local.md) · [Замеры и выводы](reports/0.3.8-field.md)
+
 ## 🐳 Установка
 
 Готовый образ `ghcr.io/bloodybarondev/infinity-xray` собран на базе `remnawave/node:3.4.6`. В сервисе ноды меняется только `image`: порты, секрет панели, тома и остальные настройки остаются прежними.
