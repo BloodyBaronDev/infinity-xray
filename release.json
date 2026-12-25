@@ -1,6 +1,6 @@
 {
   "name": "Infinity Xray",
-  "status": "release",
+  "status": "release-candidate",
   "upstream": {
     "repository": "https://github.com/XTLS/Xray-core.git",
     "tag": "v26.11.9",
@@ -13,7 +13,7 @@
   ],
   "patch": {
     "file": "infinity-xray.patch",
-    "sha256": "d821cc568b8cd29c20702ad024de0fa9fac3bd842453b0840b193ce6eef26c46"
+    "sha256": "1302cfab9375e90d849fe03588b0bbc2823cd2faa70f3f1e600a50432997fb10"
   },
   "components": [
     {

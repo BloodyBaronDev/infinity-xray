@@ -1479,8 +1479,598 @@ index 0000000..7509e86
 +		})
 +	}
 +}
+diff --git a/common/mux/idle_flush.go b/common/mux/idle_flush.go
+new file mode 100644
+index 0000000..529151f
+--- /dev/null
++++ b/common/mux/idle_flush.go
+@@ -0,0 +1,93 @@
++package mux
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++const (
++	// Размер заголовка метаданных для служебного кадра KeepAlive:
++	// 2 байта длины заголовка, 2 байта идентификатора сессии, 1 байт статуса и 1 байт флагов.
++	idleFlushMetaSize = 6
++	// Размер поля длины полезной нагрузки кадра в формате big endian.
++	idleFlushLenFieldSize = 2
++	// Суммарные служебные накладные расходы одного кадра на проводе.
++	idleFlushFrameOverhead = idleFlushMetaSize + idleFlushLenFieldSize
++	// Минимальный и максимальный допустимый размер данных на проводе.
++	idleFlushMinSize = idleFlushFrameOverhead
++	idleFlushMaxSize = 131072
++)
++
++// writeIdleFlush формирует один или несколько служебных кадров KeepAlive с флагом данных
++// и нулевой полезной нагрузкой суммарным размером size байт на проводе (включая накладные
++// расходы 8 байт на кадр) и отправляет их одной записью в w.
++// При ошибке сборки все выделенные буферы освобождаются; после вызова w.WriteMultiBuffer
++// владение буферами переходит к w.
++func writeIdleFlush(w buf.Writer, size int) error {
++	return writeIdleFlushWithMeta(w, size, func(b *buf.Buffer) error {
++		return (FrameMetadata{
++			SessionID:     0,
++			SessionStatus: SessionStatusKeepAlive,
++			Option:        OptionData,
++		}).WriteTo(b)
++	})
++}
++
++// writeIdleFlushWithMeta собирает последовательность кадров с помощью заданной функции записи
++// метаданных и передаёт собранный MultiBuffer в w одной операцией записи.
++func writeIdleFlushWithMeta(w buf.Writer, size int, writeMeta func(*buf.Buffer) error) error {
++	if w == nil {
++		return errors.New("idle flush writer is nil")
++	}
++	if size < idleFlushMinSize || size > idleFlushMaxSize {
++		return fmt.Errorf("idle flush size %d out of range [%d, %d]", size, idleFlushMinSize, idleFlushMaxSize)
++	}
++
++	frameCount := (size + buf.Size - 1) / buf.Size
++	mb := make(buf.MultiBuffer, 0, frameCount)
++	delivered := false
++	defer func() {
++		if !delivered {
++			buf.ReleaseMulti(mb)
++		}
++	}()
++
++	remaining := size
++	for remaining > 0 {
++		frameSize := remaining
++		if frameSize > buf.Size {
++			frameSize = buf.Size
++			// Если остаток меньше минимального размера кадра, уменьшаем текущий кадр,
++			// чтобы последний кадр составил ровно 8 байт и итог точно совпал с size.
++			if remaining-frameSize < idleFlushFrameOverhead {
++				frameSize = remaining - idleFlushFrameOverhead
++			}
++		}
++
++		b := buf.New()
++		if err := writeMeta(b); err != nil {
++			b.Release()
++			return err
++		}
++		if int(b.Len()) != idleFlushMetaSize {
++			b.Release()
++			return fmt.Errorf("unexpected keepalive metadata length: %d", b.Len())
++		}
++
++		payloadLen := frameSize - idleFlushFrameOverhead
++		binary.BigEndian.PutUint16(b.Extend(idleFlushLenFieldSize), uint16(payloadLen))
++		if payloadLen > 0 {
++			clear(b.Extend(int32(payloadLen)))
++		}
++
++		mb = append(mb, b)
++		remaining -= frameSize
++	}
++
++	// После передачи буферов в writer освобождением управляет сам w.
++	delivered = true
++	return w.WriteMultiBuffer(mb)
++}
+diff --git a/common/mux/idle_flush_test.go b/common/mux/idle_flush_test.go
+new file mode 100644
+index 0000000..4cabb59
+--- /dev/null
++++ b/common/mux/idle_flush_test.go
+@@ -0,0 +1,286 @@
++package mux
++
++import (
++	"bytes"
++	"encoding/binary"
++	"errors"
++	"io"
++	"testing"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++// idleFlushCaptureWriter сохраняет копии полученных кадров и освобождает MultiBuffer как владелец.
++type idleFlushCaptureWriter struct {
++	calls  int
++	frames [][]byte
++	wire   []byte
++}
++
++func (w *idleFlushCaptureWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	w.calls++
++	for _, b := range mb {
++		frame := append([]byte(nil), b.Bytes()...)
++		w.frames = append(w.frames, frame)
++		w.wire = append(w.wire, frame...)
++	}
++	buf.ReleaseMulti(mb)
++	return nil
++}
++
++// idleFlushHoldErrorWriter удерживает переданный MultiBuffer без освобождения,
++// чтобы тест мог проверить, что вызывающая сторона не освободила буферы после передачи.
++type idleFlushHoldErrorWriter struct {
++	calls  int
++	err    error
++	lastMB buf.MultiBuffer
++}
++
++func (w *idleFlushHoldErrorWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	w.calls++
++	w.lastMB = mb
++	return w.err
++}
++
++// verifyIdleFlushFrame проверяет бинарный формат одного кадра и декодирование метаданных.
++func verifyIdleFlushFrame(t *testing.T, frame []byte, expectedMeta []byte) {
++	t.Helper()
++
++	if len(frame) < idleFlushFrameOverhead || len(frame) > buf.Size {
++		t.Fatalf("некорректная длина кадра: %d (ожидалось [%d, %d])", len(frame), idleFlushFrameOverhead, buf.Size)
++	}
++	if !bytes.Equal(frame[:idleFlushMetaSize], expectedMeta) {
++		t.Fatalf("заголовок метаданных %x не совпадает с ожидаемым %x", frame[:idleFlushMetaSize], expectedMeta)
++	}
++
++	payloadLen := int(binary.BigEndian.Uint16(frame[idleFlushMetaSize:idleFlushFrameOverhead]))
++	if len(frame) != idleFlushFrameOverhead+payloadLen {
++		t.Fatalf("длина кадра %d не соответствует полю длины полезной нагрузки %d", len(frame), payloadLen)
++	}
++	for i, v := range frame[idleFlushFrameOverhead:] {
++		if v != 0 {
++			t.Fatalf("найден ненулевой байт 0x%02x в полезной нагрузке на смещении %d", v, i)
++		}
++	}
++
++	r := bytes.NewReader(frame)
++	var meta FrameMetadata
++	if err := meta.Unmarshal(r, false); err != nil {
++		t.Fatalf("ошибка разбора заголовка кадра: %v", err)
++	}
++	if meta.SessionID != 0 {
++		t.Fatalf("ожидался SessionID 0, получено %d", meta.SessionID)
++	}
++	if meta.SessionStatus != SessionStatusKeepAlive {
++		t.Fatalf("ожидался статус %v, получено %v", SessionStatusKeepAlive, meta.SessionStatus)
++	}
++	if meta.Option != OptionData {
++		t.Fatalf("ожидались флаги %v, получено %v", OptionData, meta.Option)
++	}
++
++	var lenBytes [2]byte
++	if _, err := io.ReadFull(r, lenBytes[:]); err != nil {
++		t.Fatalf("ошибка чтения длины полезной нагрузки: %v", err)
++	}
++	if got := int(binary.BigEndian.Uint16(lenBytes[:])); got != payloadLen {
++		t.Fatalf("разобранная длина полезной нагрузки %d != %d", got, payloadLen)
++	}
++	payload := make([]byte, payloadLen)
++	if _, err := io.ReadFull(r, payload); err != nil {
++		t.Fatalf("ошибка чтения полезной нагрузки: %v", err)
++	}
++	if r.Len() != 0 {
++		t.Fatalf("остались непрочитанные байты кадра: %d", r.Len())
++	}
++}
++
++func TestWriteIdleFlushFormat(t *testing.T) {
++	// Заполняем буфер ненулевыми байтами и возвращаем в пул для проверки очистки через clear.
++	dirty := buf.New()
++	raw := dirty.Extend(buf.Size)
++	for i := range raw {
++		raw[i] = 0xFF
++	}
++	dirty.Release()
++
++	metaBuf := buf.New()
++	defer metaBuf.Release()
++	if err := (FrameMetadata{
++		SessionID:     0,
++		SessionStatus: SessionStatusKeepAlive,
++		Option:        OptionData,
++	}).WriteTo(metaBuf); err != nil {
++		t.Fatalf("ошибка формирования эталонного заголовка: %v", err)
++	}
++	expectedMeta := append([]byte(nil), metaBuf.Bytes()...)
++	rawExpectedMeta := []byte{0x00, 0x04, 0x00, 0x00, byte(SessionStatusKeepAlive), byte(OptionData)}
++	if !bytes.Equal(expectedMeta, rawExpectedMeta) {
++		t.Fatalf("неожиданный эталонный заголовок: %x != %x", expectedMeta, rawExpectedMeta)
++	}
++
++	sizes := []int{8, 9, 64, 4096, buf.Size, buf.Size + 1, buf.Size + 7, buf.Size + 8, 2 * buf.Size, idleFlushMaxSize}
++	for _, size := range sizes {
++		var w idleFlushCaptureWriter
++		if err := writeIdleFlush(&w, size); err != nil {
++			t.Fatalf("writeIdleFlush(size=%d) вернула ошибку: %v", size, err)
++		}
++		if w.calls != 1 {
++			t.Fatalf("size=%d: ожидалась 1 запись WriteMultiBuffer, получено %d", size, w.calls)
++		}
++		if len(w.wire) != size {
++			t.Fatalf("size=%d: суммарный размер на проводе %d != %d", size, len(w.wire), size)
++		}
++
++		total := 0
++		for _, frame := range w.frames {
++			verifyIdleFlushFrame(t, frame, expectedMeta)
++			total += len(frame)
++		}
++		if total != size {
++			t.Fatalf("size=%d: сумма длин кадров %d != %d", size, total, size)
++		}
++
++		// Проверяем разбор объединённого потока байт целиком.
++		stream := bytes.NewReader(w.wire)
++		parsedFrames := 0
++		for stream.Len() > 0 {
++			var meta FrameMetadata
++			if err := meta.Unmarshal(stream, false); err != nil {
++				t.Fatalf("size=%d: ошибка разбора потока на кадре %d: %v", size, parsedFrames, err)
++			}
++			var lenBytes [2]byte
++			if _, err := io.ReadFull(stream, lenBytes[:]); err != nil {
++				t.Fatalf("size=%d: ошибка чтения длины на кадре %d: %v", size, parsedFrames, err)
++			}
++			n := int(binary.BigEndian.Uint16(lenBytes[:]))
++			payload := make([]byte, n)
++			if _, err := io.ReadFull(stream, payload); err != nil {
++				t.Fatalf("size=%d: ошибка чтения полезной нагрузки на кадре %d: %v", size, parsedFrames, err)
++			}
++			for _, b := range payload {
++				if b != 0 {
++					t.Fatalf("size=%d: ненулевой байт в потоке на кадре %d", size, parsedFrames)
++				}
++			}
++			parsedFrames++
++		}
++		if parsedFrames != len(w.frames) {
++			t.Fatalf("size=%d: разобрано %d кадров, отправлено %d", size, parsedFrames, len(w.frames))
++		}
++	}
++}
++
++func TestWriteIdleFlushBounds(t *testing.T) {
++	// Проверка nil writer.
++	if err := writeIdleFlush(nil, idleFlushMinSize); err == nil {
++		t.Fatal("ожидалась ошибка при nil writer")
++	}
++
++	// Проверка выхода за допустимый диапазон размеров.
++	invalidSizes := []int{-100, -1, 0, 1, 7, idleFlushMaxSize + 1, 262144}
++	for _, size := range invalidSizes {
++		var w idleFlushCaptureWriter
++		if err := writeIdleFlush(&w, size); err == nil {
++			t.Fatalf("size=%d: ожидалась ошибка валидации", size)
++		}
++		if w.calls != 0 {
++			t.Fatalf("size=%d: при ошибке валидации writer не должен вызываться, вызовов: %d", size, w.calls)
++		}
++	}
++
++	// Проверка разбиения на граничных размерах.
++	cases := []struct {
++		size      int
++		frameLens []int
++	}{
++		{size: 8, frameLens: []int{8}},
++		{size: buf.Size, frameLens: []int{buf.Size}},
++		{size: buf.Size + 1, frameLens: []int{buf.Size - 7, 8}},
++		{size: buf.Size + 7, frameLens: []int{buf.Size - 1, 8}},
++		{size: buf.Size + 8, frameLens: []int{buf.Size, 8}},
++		{size: idleFlushMaxSize, frameLens: []int{
++			buf.Size, buf.Size, buf.Size, buf.Size,
++			buf.Size, buf.Size, buf.Size, buf.Size,
++			buf.Size, buf.Size, buf.Size, buf.Size,
++			buf.Size, buf.Size, buf.Size, buf.Size,
++		}},
++	}
++	for _, tc := range cases {
++		var w idleFlushCaptureWriter
++		if err := writeIdleFlush(&w, tc.size); err != nil {
++			t.Fatalf("size=%d: неожиданная ошибка: %v", tc.size, err)
++		}
++		if len(w.frames) != len(tc.frameLens) {
++			t.Fatalf("size=%d: ожидалось %d кадров, получено %d", tc.size, len(tc.frameLens), len(w.frames))
++		}
++		for i, wantLen := range tc.frameLens {
++			if gotLen := len(w.frames[i]); gotLen != wantLen {
++				t.Fatalf("size=%d: кадр %d имеет длину %d, ожидалось %d", tc.size, i, gotLen, wantLen)
++			}
++		}
++	}
++}
++
++func TestWriteIdleFlushWriterError(t *testing.T) {
++	writeErr := errors.New("write failed")
++	w := &idleFlushHoldErrorWriter{err: writeErr}
++	defer func() {
++		if w.lastMB != nil {
++			buf.ReleaseMulti(w.lastMB)
++		}
++	}()
++
++	err := writeIdleFlush(w, 2*buf.Size)
++	if !errors.Is(err, writeErr) {
++		t.Fatalf("ожидалась ошибка %v, получено %v", writeErr, err)
++	}
++	if w.calls != 1 {
++		t.Fatalf("ожидался 1 вызов WriteMultiBuffer, получено %d", w.calls)
++	}
++	if len(w.lastMB) != 2 {
++		t.Fatalf("ожидалось 2 буфера в MultiBuffer, получено %d", len(w.lastMB))
++	}
++	// После передачи буферов в w они должны оставаться нетронутыми до освобождения самим w.
++	for i, b := range w.lastMB {
++		if b == nil {
++			t.Fatalf("буфер %d равен nil после ошибки writer", i)
++		}
++		if b.Len() != buf.Size {
++			t.Fatalf("буфер %d имеет длину %d вместо %d (вероятно, был освобождён после передачи)", i, b.Len(), buf.Size)
++		}
++	}
++}
++
++func TestWriteIdleFlushBuildError(t *testing.T) {
++	buildErr := errors.New("metadata write failed")
++	var w idleFlushCaptureWriter
++	call := 0
++	err := writeIdleFlushWithMeta(&w, 2*buf.Size, func(b *buf.Buffer) error {
++		call++
++		if call == 2 {
++			return buildErr
++		}
++		return (FrameMetadata{
++			SessionID:     0,
++			SessionStatus: SessionStatusKeepAlive,
++			Option:        OptionData,
++		}).WriteTo(b)
++	})
++	if !errors.Is(err, buildErr) {
++		t.Fatalf("ожидалась ошибка сборки %v, получено %v", buildErr, err)
++	}
++	if w.calls != 0 {
++		t.Fatalf("при ошибке сборки writer не должен вызываться, вызовов: %d", w.calls)
++	}
++
++	// Проверка ошибки при неожиданной длине заголовка метаданных.
++	err = writeIdleFlushWithMeta(&w, idleFlushMinSize, func(b *buf.Buffer) error {
++		return nil
++	})
++	if err == nil {
++		t.Fatal("ожидалась ошибка при некорректной длине заголовка метаданных")
++	}
++	if w.calls != 0 {
++		t.Fatalf("при некорректной длине заголовка writer не должен вызываться, вызовов: %d", w.calls)
++	}
++}
+diff --git a/common/mux/idle_policy.go b/common/mux/idle_policy.go
+new file mode 100644
+index 0000000..e33a695
+--- /dev/null
++++ b/common/mux/idle_policy.go
+@@ -0,0 +1,58 @@
++package mux
++
++import (
++	"os"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++// Ограничиваем накладные расходы одной отправкой на 4 МиБ.
++// При непрерывной передаче накапливаем право только на одну отправку.
++const idleThreshold = 4 << 20
++const idleFrameBytes = 128 << 10
++
++type idleWriter struct {
++	target  buf.Writer
++	mu      sync.Mutex
++	pending int
++	last    time.Time
++}
++
++func idleEnabled(tag string) bool {
++	if tag == "" {
++		return false
++	}
++	for _, v := range strings.Split(os.Getenv("XRAY_IC_MUX_FLUSH_TAGS"), ",") {
++		if strings.TrimSpace(v) == tag {
++			return true
++		}
++	}
++	return false
++}
++
++func (w *idleWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	w.mu.Lock()
++	defer w.mu.Unlock()
++	n := int(mb.Len())
++	err := w.target.WriteMultiBuffer(mb)
++	if err == nil && n > 0 {
++		w.pending = min(idleThreshold, w.pending+n)
++		w.last = time.Now()
++	}
++	return err
++}
++
++func (w *idleWriter) flush(now time.Time) error {
++	if !w.mu.TryLock() {
++		return nil
++	}
++	defer w.mu.Unlock()
++	if w.pending < idleThreshold || now.Sub(w.last) < 500*time.Millisecond {
++		return nil
++	}
++	w.pending = 0
++	return writeIdleFlush(w.target, idleFrameBytes)
++}
+diff --git a/common/mux/idle_policy_test.go b/common/mux/idle_policy_test.go
+new file mode 100644
+index 0000000..ffa237d
+--- /dev/null
++++ b/common/mux/idle_policy_test.go
+@@ -0,0 +1,129 @@
++package mux
++
++import (
++	"bytes"
++	"io"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/icstats"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/common/signal/done"
++	"github.com/xtls/xray-core/transport"
++)
++
++func TestIdlePolicyTags(t *testing.T) {
++	t.Setenv("XRAY_IC_MUX_FLUSH_TAGS", "")
++	if idleEnabled("") || idleEnabled("web") {
++		t.Fatal("режим включён по умолчанию")
++	}
++	t.Setenv("XRAY_IC_MUX_FLUSH_TAGS", "web, alt")
++	if !idleEnabled("alt") || idleEnabled("web2") || idleEnabled("") {
++		t.Fatal("ошибка выбора входа")
++	}
++}
++
++func TestIdleTimer(t *testing.T) {
++	t.Setenv("XRAY_IC_MUX_KEEPALIVE", "0")
++	sink := &icBlockingWriter{entered: make(chan buf.MultiBuffer, 1), release: make(chan struct{})}
++	idle := &idleWriter{target: sink, pending: idleThreshold, last: time.Now().Add(-time.Second)}
++	w := &ServerWorker{done: done.New(), idle: idle, link: &transport.Link{Writer: idle}}
++	stopped := make(chan struct{})
++	icstats.MuxWorkersActive.Add(1)
++	go func() { defer close(stopped); w.keepAlive() }()
++	defer func() {
++		w.done.Close()
++		close(sink.release)
++		select {
++		case <-stopped:
++		case <-time.After(2 * time.Second):
++			t.Error("таймер не остановился")
++		}
++	}()
++	select {
++	case mb := <-sink.entered:
++		if mb.Len() != idleFrameBytes {
++			t.Fatal("неверный размер служебной записи")
++		}
++		if err := idle.flush(time.Now()); err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(3 * time.Second):
++		t.Fatal("таймер не сработал")
++	}
++}
++
++func TestIdleBufferedStream(t *testing.T) {
++	var wire bytes.Buffer
++	w := &idleWriter{target: buf.NewWriter(&wire)}
++	out := NewResponseWriter(7, w, protocol.TransferTypeStream)
++	data := bytes.Repeat([]byte{0xab}, buf.Size)
++	send := func() {
++		b := buf.New()
++		b.Write(data)
++		if err := out.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	send()
++	before := wire.Len()
++	if err := w.flush(w.last.Add(time.Second)); err != nil || wire.Len() != before {
++		t.Fatal("лишняя отправка для малого ответа")
++	}
++	for i := 1; i < idleThreshold/buf.Size; i++ {
++		send()
++	}
++	end := wire.Len()
++	if err := w.flush(w.last.Add(499 * time.Millisecond)); err != nil || wire.Len() != end {
++		t.Fatal("ранняя отправка")
++	}
++	for _, delay := range []time.Duration{time.Second, 2 * time.Second} {
++		if err := w.flush(w.last.Add(delay)); err != nil {
++			t.Fatal(err)
++		}
++		if wire.Len() != end+idleFrameBytes {
++			t.Fatal("неверный объём служебных данных")
++		}
++	}
++	// Прокси удерживает последние 80 КиБ, пока ответ остаётся открытым.
++	const tail = 80 << 10
++	available := bytes.NewBuffer(bytes.Clone(wire.Next(wire.Len() - tail)))
++	r := &buf.BufferedReader{Reader: buf.NewReader(available)}
++	defer r.Interrupt()
++	var client ClientWorker
++	got := 0
++	resumed := false
++	for got < idleThreshold+buf.Size {
++		if got == idleThreshold && !resumed {
++			// Следующий запрос начинается только после получения всего ответа.
++			send()
++			available.Write(wire.Bytes())
++			resumed = true
++		}
++		var m FrameMetadata
++		if err := m.Unmarshal(r, false); err != nil {
++			t.Fatal(err)
++		}
++		if m.SessionStatus == SessionStatusKeepAlive {
++			if err := client.handleStatueKeepAlive(&m, r); err != nil {
++				t.Fatal(err)
++			}
++			continue
++		}
++		if m.SessionID != 7 || !m.Option.Has(OptionData) {
++			t.Fatal("повреждён заголовок")
++		}
++		var block bytes.Buffer
++		if err := buf.Copy(NewStreamReader(r), buf.NewWriter(&block)); err != nil {
++			t.Fatal(err)
++		}
++		if !bytes.Equal(block.Bytes(), data) {
++			t.Fatal("изменилось содержимое потока")
++		}
++		got += block.Len()
++	}
++	if _, err := r.ReadByte(); err != io.EOF {
++		t.Fatal("лишние данные")
++	}
++}
 diff --git a/common/mux/server.go b/common/mux/server.go
-index 8dd48a1..e8515b4 100644
+index 8dd48a1..88fb063 100644
 --- a/common/mux/server.go
 +++ b/common/mux/server.go
 @@ -3,11 +3,14 @@ package mux
@@ -1529,11 +2119,12 @@ index 8dd48a1..e8515b4 100644
  		return s.dispatcher.DispatchLink(ctx, dest, link)
  	}
  	worker, err := NewServerWorker(ctx, s.dispatcher, link)
-@@ -90,24 +99,102 @@ type ServerWorker struct {
+@@ -90,24 +99,115 @@ type ServerWorker struct {
  	sessionManager *SessionManager
  	done           *done.Instance
  	timer          *time.Ticker
 +	lastWrite      atomic.Int64 // IC-форк: время последней записи клиенту, unix nano
++	idle           *idleWriter
 +}
 +
 +// activityWriter: IC-форк. Запоминает время каждой записи в downlink, чтобы keepalive
@@ -1563,6 +2154,10 @@ index 8dd48a1..e8515b4 100644
 +	worker.lastWrite.Store(time.Now().UnixNano())
 +	worker.link = &transport.Link{Reader: link.Reader, Writer: &activityWriter{Writer: &MutexWriter{Writer: link.Writer}, last: &worker.lastWrite}}
  	if inbound := session.InboundFromContext(ctx); inbound != nil {
++		if idleEnabled(inbound.Tag) {
++			worker.idle = &idleWriter{target: worker.link.Writer}
++			worker.link.Writer = worker.idle
++		}
  		inbound.CanSpliceCopy = 3
  	}
 +	icstats.MuxWorkersTotal.Add(1)
@@ -1598,7 +2193,7 @@ index 8dd48a1..e8515b4 100644
 +func (w *ServerWorker) keepAlive() {
 +	defer icstats.MuxWorkersActive.Add(-1)
 +	sec := icstats.EnvSeconds("XRAY_IC_MUX_KEEPALIVE", 5)
-+	if sec <= 0 {
++	if sec <= 0 && w.idle == nil {
 +		<-w.done.Wait()
 +		return
 +	}
@@ -1610,8 +2205,16 @@ index 8dd48a1..e8515b4 100644
 +		select {
 +		case <-w.done.Wait():
 +			return
-+		case <-t.C:
-+			if time.Since(time.Unix(0, w.lastWrite.Load())) < next {
++		case now := <-t.C:
++			target := w.link.Writer
++			if w.idle != nil {
++				if err := w.idle.flush(now); err != nil {
++					icstats.MuxKeepAliveErr.Add(1)
++					return
++				}
++				target = w.idle.target
++			}
++			if sec <= 0 || time.Since(time.Unix(0, w.lastWrite.Load())) < next {
 +				continue
 +			}
 +			b := buf.New()
@@ -1619,7 +2222,7 @@ index 8dd48a1..e8515b4 100644
 +				b.Release()
 +				continue
 +			}
-+			if err := w.link.Writer.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
++			if err := target.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
 +				icstats.MuxKeepAliveErr.Add(1)
 +				<-w.done.Wait()
 +				return
@@ -1633,7 +2236,7 @@ index 8dd48a1..e8515b4 100644
  func handle(ctx context.Context, s *Session, output buf.Writer) {
  	writer := NewResponseWriter(s.ID, output, s.transferType)
  	if err := buf.Copy(s.input, writer); err != nil {
-@@ -163,6 +250,7 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
+@@ -163,6 +263,7 @@ func (w *ServerWorker) handleStatusKeepAlive(meta *FrameMetadata, reader *buf.Bu
  }
  
  func (w *ServerWorker) handleStatusNew(ctx context.Context, meta *FrameMetadata, reader *buf.BufferedReader) error {
